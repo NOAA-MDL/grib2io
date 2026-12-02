@@ -1225,11 +1225,24 @@ def filter_index(index: pd.DataFrame, k: str, v: typing.Any) -> pd.DataFrame:
             if getattr(v, "ndim", 1) > 1  # vectorized-indexing
             else _asarray_tuplesafe(v)
         )
+        index_values = index[k]
+        requested = [label.item() if isinstance(label, np.ndarray) and label.ndim == 0 else label]
+        if label.ndim != 0:
+            requested = list(np.ravel(v))
+        if any(isinstance(value, (str, np.str_)) for value in requested):
+
+            def metadata_label(value):
+                if isinstance(value, grib2io.templates.Grib2Metadata):
+                    definition = value.definition
+                    return definition[0] if isinstance(definition, (list, tuple)) else definition
+                return value
+
+            index_values = index_values.map(metadata_label)
         if label.ndim == 0:
             # see https://github.com/pydata/xarray/pull/4292 for details
             label_value = label[()] if label.dtype.kind in "mM" else label.item()
             try:
-                indexer = pd.Index(index[k]).get_loc(label_value)
+                indexer = pd.Index(index_values).get_loc(label_value)
                 if isinstance(indexer, int):
                     index = index.iloc[[indexer]]
                 else:
@@ -1237,7 +1250,7 @@ def filter_index(index: pd.DataFrame, k: str, v: typing.Any) -> pd.DataFrame:
             except KeyError:
                 index = index.iloc[[]]
         else:
-            indexer = pd.Index(index[k]).get_indexer_for(np.ravel(v))
+            indexer = pd.Index(index_values).get_indexer_for(np.ravel(v))
             index = index.iloc[indexer[indexer >= 0]]
 
     return index

@@ -16,7 +16,9 @@ from grib2io import tables
 
 registry = tables.ParameterRegistry()
 registry.register(
-    0, 13, 193,
+    0,
+    13,
+    193,
     center=98,
     local_version=1,
     description="Producer-defined particulate matter",
@@ -33,8 +35,12 @@ naming algorithm:
 ```python
 codes = tables.CodeTableRegistry()
 codes.register(
-    "4.238", 193, center=98, local_version=1,
-    description="Producer-defined source", provenance="Producer table v1",
+    "4.238",
+    193,
+    center=98,
+    local_version=1,
+    description="Producer-defined source",
+    provenance="Producer table v1",
 )
 definition = message.resolve_code("4.238", 193, registry=codes)
 ```

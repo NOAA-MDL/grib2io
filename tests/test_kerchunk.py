@@ -721,6 +721,11 @@ def test_standard_zarr_open(gfs_jpeg_path, tmp_path):
     import xarray as xr
     import grib2io.codecs  # Force codec registration if not already done
 
+    try:
+        from zarr.core.buffer import default_buffer_prototype
+    except ImportError:  # Zarr 2 stores accept bytes directly.
+        default_buffer_prototype = None
+
     # 1. Generate Kerchunk reference manifest
     from grib2io.kerchunk import ReferenceGenerator
 
@@ -735,16 +740,20 @@ def test_standard_zarr_open(gfs_jpeg_path, tmp_path):
     # inline-only reads in the affected fsspec versions. fsspec reference
     # access is exercised separately by test_json_round_trip_via_fsspec.
     refs = {}
+    buffer_type = default_buffer_prototype().buffer if default_buffer_prototype is not None else None
     for key, ref in gen.manifest["refs"].items():
         if isinstance(ref, str):
-            refs[key] = base64.b64decode(ref[7:]) if ref.startswith("base64:") else ref.encode()
+            value = base64.b64decode(ref[7:]) if ref.startswith("base64:") else ref.encode()
         elif isinstance(ref, (list, tuple)) and len(ref) == 3:
             uri, offset, length = ref
             parsed = urlparse(uri)
             path = parsed.path if parsed.scheme == "file" else uri
             with open(path, "rb") as source:
                 source.seek(offset)
-                refs[key] = source.read(length)
+                value = source.read(length)
+        else:
+            continue
+        refs[key] = buffer_type.from_bytes(value) if buffer_type is not None else value
 
     ds = xr.open_dataset(refs, engine="zarr", consolidated=False, zarr_format=2)
 
