@@ -2,6 +2,7 @@
 """Generate WMO v22–v36 chemistry parameter and code-table snapshots."""
 
 import argparse
+import ast
 import csv
 import pprint
 from pathlib import Path
@@ -72,7 +73,12 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--check", action="store_true", help="Check output without writing it.")
 args = parser.parse_args()
 if args.check:
-    if not output.exists() or output.read_text(encoding="utf-8") != text:
+    try:
+        current = ast.parse(output.read_text(encoding="utf-8"))
+        generated = ast.parse(text)
+    except (OSError, SyntaxError, UnicodeDecodeError):
+        parser.exit(1, f"{output} is missing or out of date.\n")
+    if ast.dump(current) != ast.dump(generated):
         parser.exit(1, f"{output} is missing or out of date.\n")
 else:
     output.write_text(text, encoding="utf-8")

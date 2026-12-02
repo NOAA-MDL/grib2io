@@ -5,11 +5,18 @@ import csv
 import argparse
 import re
 import unicodedata
+from collections import Counter
 from pathlib import Path
 
 from grib2io.tables import get_table, iter_parameter_table
 from grib2io.tables._ncep_aerosol_names import NCEP_AEROSOL_NAMES, NCEP_SOURCE_SINK_NAMES
-from grib2io.tables.chemistry_names import ncep_quantity_prefix, ncep_ec_species_short_name
+from grib2io.tables.chemistry_names import (
+    _aerosol_name_slug,
+    ncep_aerosol_product_token,
+    ncep_chemical_formula_token,
+    ncep_chemical_product_token,
+    ncep_quantity_species_name,
+)
 
 
 def readable_slug(text):
@@ -17,47 +24,20 @@ def readable_slug(text):
     return re.sub(r"[^A-Za-z0-9]+", "_", text).strip("_")
 
 
-def formula_token(formula):
-    """Keep NCEP chemical formula notation readable and GRIB-key safe."""
-    token = str(formula).replace("*", "_rad")
-    token = token.replace("+", "plus").replace("−", "minus").replace("-", "_")
-    return readable_slug(token) or "unknown_species"
-
-
 def source_slug(name):
     return readable_slug(name).lower() or "unknown_source"
 
 
-def aerosol_token(name):
-    value = readable_slug(name).lower()
-    for phrase, token in (
-        ("secondary_particulate_organic_matter", "soa"),
-        ("primary_particulate_organic_matter", "primary_orgmat"),
-        ("particulate_organic_matter", "orgmat"),
-        ("total_aerosol", "total"),
-        ("black_carbon", "bc"),
-        ("sea_salt", "seasalt"),
-        ("ammonium", "nh4"),
-        ("nitrate", "no3"),
-        ("aerosol_high_absorption", "high_abs"),
-        ("aerosol_low_absorption", "low_abs"),
-    ):
-        value = value.replace(phrase, token)
-    return value or "unknown_aerosol"
-
-
-def suggested_name(parameter, abbreviation, code, species, family):
+def suggested_name(parameter, abbreviation, species, family, species_code=None):
     if family == "chemical":
-        formula = str(species[1]).strip()
-        ec_name = ncep_ec_species_short_name(code, species[0])
-        if ec_name:
-            species_token = ec_name
-        else:
-            species_token = readable_slug(species[0]) if formula.lower() in {"unknown", "none", "not applicable"} else formula_token(formula)
+        species_token = (
+            ncep_chemical_product_token(int(species_code))
+            if species_code is not None
+            else ncep_chemical_formula_token(species[1] if len(species) > 1 else "", species[0])
+        )
     else:
-        species_token = aerosol_token(species)
-    prefix = ncep_quantity_prefix(parameter, abbreviation, aerosol=family == "aerosol")
-    return f"{prefix}_{species_token}"
+        species_token = ncep_aerosol_product_token(int(species_code)) if species_code is not None else _aerosol_name_slug(species)
+    return ncep_quantity_species_name(parameter, species_token, abbreviation)
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -66,12 +46,12 @@ ROOT = Path(__file__).resolve().parent.parent
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--output", type=Path, required=True, help="destination for the generated crosswalk (not stored in the source tree by default)"
+        "--output", type=Path, required=True, help="destination for the generated inventory (not stored in the source tree by default)"
     )
     args = parser.parse_args()
     chemical_codes = get_table("4.230")
     aerosol_codes = dict(NCEP_AEROSOL_NAMES)
-    parameter_entries = tuple(iter_parameter_table(0, 20, master_version=37))
+    parameter_entries = tuple(iter_parameter_table(0, 20))
     parameters = {}
     for parameter in range(256):
         entry = next((item for item in parameter_entries if item.code == str(parameter)), None)
@@ -99,7 +79,7 @@ def main():
                     if "reserved" in species_name.lower() or species_name.lower() == "missing":
                         continue
                 sources = [(None, "")]
-                if parameter in {4, 5, 81, 82, 83}:
+                if parameter in {3, 4, 5, 81, 82, 83}:
                     sources.extend((code, name) for code, name in source_sink_codes.items())
                 for source_code, source_name in sources:
                     source_suffix = f"_{source_slug(source_name)}_s{source_code}" if source_code is not None else ""
@@ -114,26 +94,16 @@ def main():
                             "NCEP species code": species_code,
                             "NCEP species name": species_name,
                             "NCEP chemical formula": species[1] if family == "chemical" else "",
-                            "ecCodes species shortName": ncep_ec_species_short_name(species_code, species[0]) if family == "chemical" else "",
                             "NCEP source/sink code": source_code if source_code is not None else "",
                             "NCEP source/sink name": source_name,
-                            "suggested shortName": suggested_name(parameter, p.abbreviation, species_code, species, family) + source_suffix,
-                            "mapping status": (
-                                "joined to ecCodes species name by NCEP constituent code"
-                                if family == "chemical" and ncep_ec_species_short_name(species_code, species[0])
-                                else "NCEP formula/meaning fallback"
-                            ),
+                            "shortName": suggested_name(parameter, p.abbreviation, species, family, species_code) + source_suffix,
                         }
                     )
 
-    groups = {}
-    for row in rows:
-        groups.setdefault(row["suggested shortName"], []).append(row)
-    for name, group in groups.items():
-        if len(group) > 1:
-            for row in group:
-                row["suggested shortName"] = f"{name}_c{row['NCEP species code']}"
-                row["mapping status"] += "; species-code suffix resolves duplicate table formula/name"
+    generated_names = [row["shortName"] for row in rows]
+    if len(generated_names) != len(set(generated_names)):
+        duplicates = sorted(name for name, count in Counter(generated_names).items() if count > 1)
+        raise ValueError(f"NCEP chemistry inventory contains unresolved shortName collisions: {duplicates[:20]}")
 
     columns = [
         "family",
@@ -145,18 +115,16 @@ def main():
         "NCEP species code",
         "NCEP species name",
         "NCEP chemical formula",
-        "ecCodes species shortName",
         "NCEP source/sink code",
         "NCEP source/sink name",
-        "suggested shortName",
-        "mapping status",
+        "shortName",
     ]
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with args.output.open("w", encoding="utf-8", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=columns)
         writer.writeheader()
         writer.writerows(rows)
-    print(f"Wrote {len(rows)} NCEP/ecCodes table combinations to {args.output}")
+    print(f"Wrote {len(rows)} NCEP table combinations to {args.output}")
 
 
 if __name__ == "__main__":

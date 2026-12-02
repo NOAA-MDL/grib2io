@@ -385,7 +385,7 @@ def test_template_discovery_reports_g2c_170_native_matrix(monkeypatch):
         assert capability.reason and "1.7.0" in capability.reason
 
 
-def test_ecmwf_local_constituent_without_ncep_definition_is_not_invented():
+def test_unknown_local_constituent_without_ncep_definition_is_not_invented():
     from grib2io.tables import resolve_chemistry_name
 
     local = resolve_chemistry_name({"constituentType": 65507}, center=98, local_version=1)
@@ -408,7 +408,74 @@ def test_chemistry_name_uses_ncep_constituent_formula():
     assert result.short_name == "dst_calc"
     assert result.name == "Calcite"
     assert result.status == "defined"
-    assert result.source == "ecCodes 2.49.0"
+    assert result.source.startswith("WMO C-14")
+
+
+def test_species_synonyms_are_keyed_by_ncep_formula_not_constituent_code(monkeypatch):
+    from grib2io import tables
+    from grib2io.tables.chemistry_names import ncep_chemical_short_name
+
+    original_get_table = tables.get_table
+
+    def synthetic_table(name, *args, **kwargs):
+        if name == "4.230":
+            return {"65000": ["Synthetic aromatic peroxide radical", "ArOO"]}
+        return original_get_table(name, *args, **kwargs)
+
+    monkeypatch.setattr(tables, "get_table", synthetic_table)
+    assert ncep_chemical_short_name(65000) == "AROO2"
+
+
+def test_aerosol_constituent_aliases_use_compact_species_tokens():
+    from grib2io.tables.chemistry_names import ncep_chemical_short_name
+
+    assert ncep_chemical_short_name(62032) == "SOAbio"
+    assert ncep_chemical_short_name(62033) == "SOAanthro"
+
+
+def test_chemistry_name_resolution_uses_ncep_provenance_without_external_ids():
+    from grib2io.tables import resolve_chemistry_name
+
+    result = resolve_chemistry_name({"constituentType": 10007}, center=7, master_version=37)
+    assert result.short_name == "CH3CN"
+    assert result.source.startswith("WMO C-14")
+    assert not hasattr(result, "chem_id")
+
+
+def test_chemistry_name_lookup_does_not_import_an_external_library():
+    import subprocess
+    import sys
+
+    command = "import sys; import grib2io.tables.chemistry_names; assert not any('eccodes' in name.lower() for name in sys.modules)"
+    completed = subprocess.run([sys.executable, "-c", command], capture_output=True, text=True)
+    assert completed.returncode == 0, completed.stderr
+
+
+def test_inventory_species_aliases_are_derived_from_formula_not_code():
+    import importlib.util
+    from pathlib import Path
+
+    path = Path(__file__).parents[1] / "make_grib2_tables" / "generate_ncep_chemistry_inventory.py"
+    spec = importlib.util.spec_from_file_location("chemistry_inventory_generator", path)
+    generator = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(generator)
+
+    assert generator.suggested_name(3, "e", ["Synthetic aromatic peroxide radical", "ArOO"], "chemical") == "emisAROO2"
+
+
+def test_formula_aliases_preserve_charge_and_name_fallback():
+    from grib2io.tables.chemistry_names import ncep_chemical_formula_token
+
+    assert ncep_chemical_formula_token("HClO−", "hypochlorous radical") != ncep_chemical_formula_token("HClO", "hypochlorous acid")
+    assert ncep_chemical_formula_token("", "Calcite") == "dst_calc"
+
+
+def test_aerosol_product_tokens_are_disjoint_from_chemical_tokens():
+    from grib2io.tables.chemistry_names import ncep_aerosol_product_token, ncep_chemical_product_token
+
+    assert ncep_aerosol_product_token(62032) != ncep_chemical_product_token(62032)
+    assert ncep_aerosol_product_token(62033) != ncep_chemical_product_token(62033)
+    assert ncep_aerosol_product_token(10055) != ncep_chemical_product_token(10055)
 
 
 def test_chemistry_name_resolves_ncep_aerosol_and_size_selectors():

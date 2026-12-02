@@ -452,7 +452,7 @@ def apply_readable_canonical_name(message, name):
 
     # Compact NCEP quantity+species names are generated from current tables,
     # so the same pattern works when table contents evolve.
-    if "_" not in name:
+    if name:
         from .tables.chemistry_names import ncep_aerosol_product_token
 
         compact_matches = []

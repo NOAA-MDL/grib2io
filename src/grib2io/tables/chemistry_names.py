@@ -9,7 +9,6 @@ import re
 import unicodedata
 from types import MappingProxyType
 
-from ._eccodes_chemistry_names import ECODES_CHEMISTRY_NAMES, ECODES_CHEMISTRY_SOURCE
 from ._ncep_aerosol_names import (
     NCEP_AEROSOL_NAMES,
     NCEP_AEROSOL_RESERVED,
@@ -19,6 +18,7 @@ from ._ncep_aerosol_names import (
     NCEP_SOURCE_SINK_SOURCE,
 )
 from .parameter_registry import resolve_code
+from .chemistry_synonyms import FORMULA_SYNONYMS, NAME_SYNONYMS
 
 
 @dataclass(frozen=True)
@@ -30,7 +30,6 @@ class ChemistryName:
     source: str | None
     status: str
     selectors: Mapping[str, int]
-    chem_id: int | None = None
 
 
 _SELECTOR_TABLES = {
@@ -198,6 +197,31 @@ def _chemical_name_key(name):
     return re.sub(r"[^a-z0-9]+", "", value)
 
 
+def _chemical_formula_key(formula):
+    # Case and charge state are chemically meaningful (e.g. HClO− vs HOCl).
+    value = str(formula).replace("−", "-").replace("–", "-").strip()
+    return re.sub(r"\s+", "", value).casefold()
+
+
+def ncep_chemical_formula_token(formula, name=""):
+    """Build a species token from NCEP formula/name text and independent aliases."""
+    name_key = _chemical_name_key(name)
+    if name_key in NAME_SYNONYMS:
+        return NAME_SYNONYMS[name_key]
+
+    formula_text = str(formula or "").strip()
+    formula_key = _chemical_formula_key(formula_text)
+    if formula_key and formula_key.casefold() not in {"unknown", "none", "notapplicable"}:
+        synonym = FORMULA_SYNONYMS.get(formula_key)
+        if synonym:
+            return synonym
+        token = _chemical_formula_slug(formula_text)
+        if "radical" in name_key and not token.endswith("_r"):
+            token += "_r"
+        return token or "unknown_species"
+    return _readable_slug(name) or "unknown_species"
+
+
 def _aerosol_name_slug(name):
     """Compress common NCEP aerosol phrases while retaining table qualifiers."""
     value = _readable_slug(name)
@@ -227,6 +251,8 @@ def ncep_aerosol_short_name(code):
     duplicates = [other for other, desc in NCEP_AEROSOL_NAMES if _aerosol_name_slug(desc) == alias]
     if len(duplicates) > 1:
         alias = f"{alias}_a{code}"
+    # Aerosol and constituent tables are separate selectors but share the
+    # public namespace. Keep their species tokens disjoint.
     return "aer_" + alias
 
 
@@ -244,7 +270,7 @@ def ncep_aerosol_product_token(code):
         ("chlorine_nitrate", "ClNO3"),
         ("bromine_nitrate", "BrNO3"),
         ("peroxyacetyl_nitrate", "PAN"),
-        ("methyl_peroxy_nitrate", "CH3O2NO2"),
+        ("methyl_peroxy_nitrate", "aerCH3O2NO2"),
         ("organic_nitrates", "OrgNO3"),
         ("peroxyacyl_nitrates", "PANs"),
     )
@@ -303,6 +329,9 @@ def ncep_aerosol_product_token(code):
         token += "Dry"
     elif int(code) in {62022, 62023}:
         token += "A" if int(code) == 62022 else "B"
+    # Make aerosol identifiers distinct from Table 4.230 constituent names.
+    from . import get_table
+
     return token
 
 
@@ -330,6 +359,10 @@ def ncep_chemical_product_token(code):
     if token is None:
         return None
     token = normalize(token)
+    # Table 4.230 and 4.233 both contain a generic "Total" entry. Reserve
+    # the unqualified token for the aerosol definition.
+    if token in {"Total", "SOAbio", "SOAanthro"}:
+        return f"chem{token}"
     if token in {"reserved", "aerosol_high_absorption"}:
         return f"{token}c{code}"
     return token
@@ -344,40 +377,20 @@ def ncep_chemical_codes_for_short_name(short_name):
 
 
 def ncep_chemical_short_name(code):
-    """Return the NCEP-formula name, disambiguated only for duplicate formulas."""
+    """Return the NCEP formula/name token, disambiguated on actual collisions."""
     from . import get_table
 
     entries = get_table("4.230")
     definition = entries.get(str(code))
-    if not definition or len(definition) < 2 or not definition[1]:
+    if not definition:
         return None
-    ec_name = ncep_ec_species_short_name(code, definition[0])
-    if ec_name:
-        return ec_name
-    if str(definition[1]).strip().lower() in {"unknown", "none", "not applicable"}:
-        return _readable_slug(definition[0])
-    alias = _chemical_formula_slug(definition[1])
+    alias = ncep_chemical_formula_token(definition[1] if len(definition) > 1 else "", definition[0])
     duplicates = [
         other_code
         for other_code, other in entries.items()
-        if str(other_code).isdigit() and len(other) > 1 and _chemical_formula_slug(other[1]) == alias
+        if str(other_code).isdigit() and other and ncep_chemical_formula_token(other[1] if len(other) > 1 else "", other[0]) == alias
     ]
     return f"{alias}_c{code}" if len(duplicates) > 1 else alias
-
-
-def ncep_ec_species_short_name(code, ncep_name):
-    """Return an ecCodes species name only when its description still matches NCEP."""
-    try:
-        constituent = int(code)
-    except (TypeError, ValueError):
-        return ""
-    key = _chemical_name_key(ncep_name)
-    matches = [
-        record
-        for record in ECODES_CHEMISTRY_NAMES
-        if record["selectors"] == {"constituentType": constituent} and _chemical_name_key(record["name"]) == key
-    ]
-    return matches[0]["short_name"] if len(matches) == 1 else ""
 
 
 def ncep_aerosol_codes_for_short_name(short_name):
@@ -466,20 +479,6 @@ def _table_name(selectors, *, center, subcenter, master_version, local_version):
     return ChemistryName(short_name, name, source, "defined", MappingProxyType(dict(selectors)))
 
 
-def _ecode_name(selectors):
-    matches = [record for record in ECODES_CHEMISTRY_NAMES if all(selectors.get(key) == value for key, value in record["selectors"].items())]
-    if not matches:
-        return None
-    specificity = max(len(record["selectors"]) for record in matches)
-    matches = [record for record in matches if len(record["selectors"]) == specificity]
-    unique = {(record["short_name"], record["name"], record["chem_id"]) for record in matches}
-    if len(unique) != 1:
-        return ChemistryName(None, None, ECODES_CHEMISTRY_SOURCE, "ambiguous", MappingProxyType({}))
-    short_name, name, chem_id = next(iter(unique))
-    matching_record = matches[0]
-    return ChemistryName(short_name, name, ECODES_CHEMISTRY_SOURCE, "defined", MappingProxyType(dict(matching_record["selectors"])), chem_id)
-
-
 def resolve_chemistry_name(selectors, *, center=None, subcenter=None, master_version=None, local_version=None):
     """Resolve a human concept from a set of GRIB selectors.
 
@@ -487,9 +486,6 @@ def resolve_chemistry_name(selectors, *, center=None, subcenter=None, master_ver
     formulae. Local, missing, reserved, and unknown codes retain their status.
     """
     selectors = _validated_selectors(selectors)
-    exact = _ecode_name(selectors)
-    if exact is not None:
-        return exact
     result = _table_name(selectors, center=center, subcenter=subcenter, master_version=master_version, local_version=local_version)
     if result is None:
         primary = next(

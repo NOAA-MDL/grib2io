@@ -232,7 +232,25 @@ def test_constituent_message_names_use_ncep_formula_or_name():
     assert message.canonicalName == "mmrdst_calc"
 
 
-def test_ecmwf_local_concepts_are_not_bundled_as_ncep_chemistry_names():
+@pytest.mark.parametrize("code", [13, 62004, 62400])
+def test_underscore_species_names_can_be_applied(code):
+    import grib2io
+
+    source = grib2io.Grib2Message(gdtn=0, pdtn=40, drtn=0)
+    source.section1[:4] = [7, 0, 37, 1]
+    source.parameterCategory = 20
+    source.parameterNumber = 3
+    source.constituentType = code
+    name = source.canonicalName
+
+    restored = grib2io.Grib2Message(gdtn=0, pdtn=40, drtn=0)
+    restored.section1[:4] = [7, 0, 37, 1]
+    restored.shortName = name
+    assert restored.canonicalName == name
+    assert restored.constituentType == code
+
+
+def test_unknown_local_concepts_are_not_mapped_from_another_center():
     import grib2io
 
     source = grib2io.Grib2Message(gdtn=0, pdtn=40, drtn=0)
@@ -320,7 +338,7 @@ def test_gefs_particulate_species_names_are_compact_and_distinct():
         (10006, "emisHCN"),
     ],
 )
-def test_ncep_gas_emissions_use_eccodes_product_names(constituent, expected):
+def test_ncep_gas_emissions_use_compact_formula_names(constituent, expected):
     import grib2io
 
     message = grib2io.Grib2Message(gdtn=0, pdtn=40, drtn=0)

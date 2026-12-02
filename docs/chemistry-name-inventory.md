@@ -3,7 +3,7 @@
 The NCEP chemistry inventory is generated on demand so it can be refreshed from the current bundled tables instead of maintained as a second, hand-edited mapping:
 
 ```bash
-.venv/bin/python make_grib2_tables/generate_ncep_chemistry_crosswalk.py \
+.venv/bin/python make_grib2_tables/generate_ncep_chemistry_inventory.py \
   --output /tmp/chemistry-name-inventory.csv
 ```
 
