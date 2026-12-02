@@ -170,7 +170,11 @@ class TestJsonSerialization:
             for key in original_keys:
                 if key.endswith((".zarray", ".zattrs", ".zgroup")):
                     orig_val = json.loads(manifest["refs"][key])
-                    loaded_val = json.loads(store[key])
+                    # fsspec 2026.9.0's FSMap lookup calls ReferenceFileSystem.cat(),
+                    # which calls cat_ranges([]) for inline-only references and can
+                    # hang. cat_file handles inline refs directly; keep FSMap for
+                    # key enumeration above, but bypass its empty-range path here.
+                    loaded_val = json.loads(fs.cat_file(key))
                     assert orig_val == loaded_val, f"Metadata mismatch for {key}"
         finally:
             os.unlink(json_path)
@@ -512,13 +516,12 @@ def test_prefilter_idx_offsets_bytes_input():
     assert offsets == [0]
 
 
-def test_remote_scan_uses_shortname_filter_fast_path(monkeypatch):
-    """When shortName filter is set, remote scan should use _build_remote_index_filtered."""
+def test_remote_scan_uses_postdecode_public_name_filter(monkeypatch):
+    """Remote sidecar scan defers public-name filtering until message decode."""
     called = {}
 
-    def _fake_build(self, file_path, shortname_filter, scan_storage_options):
+    def _fake_build(self, file_path, scan_storage_options):
         called["file_path"] = file_path
-        called["shortname_filter"] = shortname_filter
         return {}, []
 
     from grib2io.kerchunk import ReferenceGenerator as _RG
@@ -533,7 +536,6 @@ def test_remote_scan_uses_shortname_filter_fast_path(monkeypatch):
     gen._scan_file("s3://example-bucket/sample.grib2", "s3://example-bucket/sample.grib2", {})
 
     assert called["file_path"] == "s3://example-bucket/sample.grib2"
-    assert called["shortname_filter"] == "TMP"
 
 
 # ---------------------------------------------------------------------------
@@ -712,13 +714,17 @@ def test_prefilter_idx_offsets_isobaric_list():
 
 
 def test_standard_zarr_open(gfs_jpeg_path, tmp_path):
-    """Verify that a generated Kerchunk reference can be opened and decoded
-    by standard xarray using the 'zarr' engine and standard fsspec mapper,
-    proving that our global numcodecs registration works correctly.
-    """
-    import fsspec
+    """Open a materialized local reference map with xarray/Zarr and decode GRIB."""
+    import base64
+    from urllib.parse import urlparse
+
     import xarray as xr
     import grib2io.codecs  # Force codec registration if not already done
+
+    try:
+        from zarr.core.buffer import default_buffer_prototype
+    except ImportError:  # Zarr 2 stores accept bytes directly.
+        default_buffer_prototype = None
 
     # 1. Generate Kerchunk reference manifest
     from grib2io.kerchunk import ReferenceGenerator
@@ -729,10 +735,27 @@ def test_standard_zarr_open(gfs_jpeg_path, tmp_path):
     json_path = str(tmp_path / "refs.json")
     gen.to_json(json_path)
 
-    # 2. Open reference using standard fsspec and xarray (engine="zarr")
-    fs = fsspec.filesystem("reference", fo=json_path)
-    mapper = fs.get_mapper("")
-    ds = xr.open_dataset(mapper, engine="zarr", consolidated=False)
+    # 2. Materialize this small local manifest as bytes. FSMap.__getitem__ in
+    # fsspec calls ReferenceFileSystem.cat(), whose empty-range path hangs for
+    # inline-only reads in the affected fsspec versions. fsspec reference
+    # access is exercised separately by test_json_round_trip_via_fsspec.
+    refs = {}
+    buffer_type = default_buffer_prototype().buffer if default_buffer_prototype is not None else None
+    for key, ref in gen.manifest["refs"].items():
+        if isinstance(ref, str):
+            value = base64.b64decode(ref[7:]) if ref.startswith("base64:") else ref.encode()
+        elif isinstance(ref, (list, tuple)) and len(ref) == 3:
+            uri, offset, length = ref
+            parsed = urlparse(uri)
+            path = parsed.path if parsed.scheme == "file" else uri
+            with open(path, "rb") as source:
+                source.seek(offset)
+                value = source.read(length)
+        else:
+            continue
+        refs[key] = buffer_type.from_bytes(value) if buffer_type is not None else value
+
+    ds = xr.open_dataset(refs, engine="zarr", consolidated=False, zarr_format=2)
 
     # 3. Access a variable and read its data
     var_name = list(ds.data_vars)[0]

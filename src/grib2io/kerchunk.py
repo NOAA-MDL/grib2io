@@ -177,7 +177,8 @@ class ReferenceGenerator:
         refs[".zgroup"] = json.dumps({"zarr_format": 2})
 
         # Collect all messages across files, keyed by variable group
-        # group_key = (shortName, typeOfFirstFixedSurface, pdtn, typeOfSecondFixedSurface, probability_key)
+        # Group keys include the chosen name, surface types, template,
+        # probability bounds and canonical chemistry identity.
         # This ensures messages with different surface types are not mixed.
         all_var_messages: Dict[tuple, list] = {}
 
@@ -213,6 +214,16 @@ class ReferenceGenerator:
                 except Exception as e:
                     raise ValueError(f"Failed to parse GRIB2 file '{file_path}': {e}") from e
 
+        public_identities = {}
+        for key in all_var_messages:
+            public_name = key[0]
+            exact_identity = key[6] if len(key) > 6 else None
+            if exact_identity is not None:
+                public_identities.setdefault(public_name, set()).add(exact_identity)
+        for public_name, identities in public_identities.items():
+            if len(identities) > 1:
+                raise ValueError(f"Readable shortName {public_name!r} is ambiguous; exact identities: " + ", ".join(sorted(identities)))
+
         # For each variable group, map messages to dimensions and build refs.
         # Track used variable names to handle collisions (same shortName
         # but different surface types).
@@ -230,7 +241,7 @@ class ReferenceGenerator:
             # Probability products are named for their threshold so each one
             # is self-describing, e.g. PTYPE_prob_between_1p0_and_2p0.
             prob_key = group_key[4]
-            if prob_key is not None:
+            if prob_key is not None and not (len(group_key) > 5 and group_key[5]):
                 var_name = f"{var_name}_{_probability_suffix(prob_key)}"
             if var_name in used_var_names:
                 used_var_names[var_name] += 1
@@ -304,7 +315,6 @@ class ReferenceGenerator:
     def _build_remote_index_filtered(
         self,
         file_path: str,
-        shortname_filter: Optional[Union[str, Set[str]]] = None,
         scan_storage_options: Optional[dict] = None,
     ):
         """Build a GRIB2 index for a remote file using sidecar pre-filtering.
@@ -321,9 +331,10 @@ class ReferenceGenerator:
         2. Checks for a remote grib2io ``.grib2ioidx`` sidecar (binary index)
            alongside the GRIB2 file — the most efficient format, containing
            pre-parsed section offsets and avoiding header reads entirely.
-        3. Fetches the wgrib2 ``.idx`` text sidecar and keeps only the byte
-           offsets whose shortName matches the filter, reducing HTTP range
-           requests from ~700 to ~1–50.
+        3. Fetches the wgrib2 ``.idx`` text sidecar and keeps byte offsets that
+           match conservative level/surface filters. Public shortName filtering
+           is applied after decoding because sidecar aliases can differ from
+           grib2io chemistry names.
         4. Saves the partial index to a filter-specific cache key so the next
            call for the same file+filter is also instant.
         5. Falls back to ``grib2io.open`` (full index, slow on first call) if
@@ -376,7 +387,7 @@ class ReferenceGenerator:
         # 2. Filter-specific partial-index cache                              #
         # ------------------------------------------------------------------ #
         filter_repr = ":".join(f"{k}={v}" for k, v in sorted(self.filters.items()))
-        filtered_cache_key = hashlib.sha1((file_path + str(size) + ":" + filter_repr).encode("ASCII")).hexdigest()
+        filtered_cache_key = hashlib.sha1((file_path + str(size) + ":chemnames-v2:" + filter_repr).encode("ASCII")).hexdigest()
         filtered_cache_path = os.path.join(cache_root, f"{filtered_cache_key}.grib2ioidx")
         if os.path.exists(filtered_cache_path):
             with builtins.open(filtered_cache_path, "rb") as cf:
@@ -417,14 +428,18 @@ class ReferenceGenerator:
         filtered_offsets: List[int] = []
         try:
             with fsspec.open(idx_url, "r", **scan_storage_options) as idxf:
-                filtered_offsets = _prefilter_idx_offsets(idxf, shortname_filter, self.filters)
+                # wgrib2 names are producer-side aliases (for example OZCON)
+                # and can differ from grib2io's public chemistry names (O3).
+                # Decode candidate records and apply the public-name filter in
+                # _matches_filters instead of risking a false-negative here.
+                filtered_offsets = _prefilter_idx_offsets(idxf, None, self.filters)
             idx_fetch_ok = True
         except Exception:
             pass
 
         if idx_fetch_ok:
             if not filtered_offsets:
-                # shortName simply does not appear in this file.
+                # No sidecar entries match the conservative level/surface filters.
                 fh.close()
                 return {}, []
             index = build_index(fh, offsets=filtered_offsets)
@@ -460,19 +475,13 @@ class ReferenceGenerator:
                 msgs = list(f)
         else:
             scan_storage_options = _remote_scan_storage_options(file_path, self.storage_options)
-            shortname_filter = self.filters.get("shortName") if self.filters else None
-            # Normalise list/tuple to a set so _prefilter_idx_offsets can do a
-            # fast membership test; leave scalar strings as-is.
-            if isinstance(shortname_filter, (list, tuple)):
-                shortname_filter = set(shortname_filter)
             # Fast path: resolve the index from a sidecar (.grib2ioidx or the
             # wgrib2 .idx) instead of fetching headers for every message.  This
-            # works whether or not a shortName filter is given: when shortName
-            # is present it is combined with any other filters; when it is
-            # absent, other filters (e.g. typeOfFirstFixedSurface/level) are
-            # still applied to the .idx, and the .grib2ioidx sidecar yields the
-            # full parsed index with no header reads at all.
-            index, msgs = self._build_remote_index_filtered(file_path, shortname_filter, scan_storage_options)
+            # works whether or not a shortName filter is given. Producer-side
+            # aliases are not safe to prefilter for chemistry, so readable-name
+            # filtering occurs after decoding. Other surface/level filters can
+            # still reduce .idx candidates.
+            index, msgs = self._build_remote_index_filtered(file_path, scan_storage_options)
 
         n_msgs = len(msgs)
 
@@ -510,7 +519,9 @@ class ReferenceGenerator:
             # to avoid grouping messages with different surface types together.
             # This mirrors how the xarray backend requires filtering to a
             # single typeOfFirstFixedSurface.
+            identity = msg.canonicalName if getattr(msg, "_isChemistryVariable", False) else None
             var_name = str(msg.shortName)
+            exact_identity = msg.variableIdentity.short_name if identity is not None else None
             type_of_first_fixed_surface = msg.typeOfFirstFixedSurface
             if hasattr(type_of_first_fixed_surface, "value"):
                 toffs_val = type_of_first_fixed_surface.value
@@ -532,12 +543,13 @@ class ReferenceGenerator:
             else:
                 tosfs_val = type_of_second_fixed_surface
 
-            # Group key: shortName + surface type + pdtn + second surface type,
-            # plus the probability threshold for probability products.  Those
+            # Include canonical chemistry identity in addition to the display
+            # name and record semantics, preventing legacy alias collisions.
+            # Also include the probability threshold for probability products.  Those
             # commonly share every other identifying field -- NBM PTYPE carries
             # four messages that differ only in their category bounds -- so
             # without the threshold they would collide into one variable.
-            group_key = (var_name, int(toffs_val), int(pdtn_val), int(tosfs_val), _probability_key(msg))
+            group_key = (var_name, int(toffs_val), int(pdtn_val), int(tosfs_val), _probability_key(msg), identity, exact_identity)
 
             entry = _MsgEntry(
                 msg=msg,

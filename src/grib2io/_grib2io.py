@@ -423,6 +423,8 @@ class open:
             else:
                 return self._msgs[key]
         elif isinstance(key, str):
+            if key.startswith("chem1_"):
+                return [message for message in self._msgs if message.variableIdentity.short_name == key]
             return self.select(shortName=key)
         elif isinstance(key, slice):
             return self._msgs[key]
@@ -453,11 +455,28 @@ class open:
 
     @property
     def variables(self):
-        """Provides a unique tuple of variable shortName strings."""
-        if self._hasindex:
-            return tuple(sorted(set([msg.shortName for msg in self._msgs])))
-        else:
+        """Provide legacy names, reporting aliases shared by chemistry identities."""
+        if not hasattr(self, "_msgs"):
             return None
+        groups = collections.defaultdict(list)
+        for msg in self._msgs:
+            groups[msg.shortName].append(msg)
+        for alias, messages in groups.items():
+            if len(messages) > 1 and any(message._isChemistryVariable for message in messages):
+                identities = {
+                    message.variableIdentity.short_name
+                    for message in messages
+                    if message._isAerosol or message._isChemical or (int(message.section0[2]) == 0 and message.parameterCategory in {13, 14, 20})
+                }
+                if len(identities) > 1:
+                    candidates = sorted({message.canonicalName for message in messages})
+                    raise ValueError(
+                        f"Ambiguous shortName {alias!r}; readable names: "
+                        + ", ".join(candidates)
+                        + "; exact identities: "
+                        + ", ".join(sorted(identities))
+                    )
+        return tuple(sorted(groups))
 
     def close(self):
         """Close the file handle."""
@@ -529,10 +548,31 @@ class open:
         nkeys = len(kwargs.keys())
         for k, v in kwargs.items():
             for m in self._msgs:
-                if hasattr(m, k) and getattr(m, k) == v:
+                if k == "canonicalName" and isinstance(v, str) and v.startswith("chem1_"):
+                    matches = m.variableIdentity.short_name == v
+                else:
+                    matches = hasattr(m, k) and getattr(m, k) == v
+                if matches:
                     idxs.append(m._msgnum)
         idxs = np.array(idxs, dtype=np.int32)
-        return [self._msgs[i] for i in [ii[0] for ii in collections.Counter(idxs).most_common() if ii[1] == nkeys]]
+        matches = [self._msgs[i] for i in [ii[0] for ii in collections.Counter(idxs).most_common() if ii[1] == nkeys]]
+        readable_name_lookup = "shortName" in kwargs or (
+            "canonicalName" in kwargs and not (isinstance(kwargs["canonicalName"], str) and kwargs["canonicalName"].startswith("chem1_"))
+        )
+        if readable_name_lookup and len(matches) > 1:
+            chemistry = [m for m in matches if m._isAerosol or m._isChemical or (int(m.section0[2]) == 0 and m.parameterCategory in {13, 14, 20})]
+            if chemistry:
+                candidates = sorted({m.canonicalName for m in matches})
+            identities = {m.variableIdentity.short_name for m in chemistry}
+            if len(identities) > 1:
+                requested_name = kwargs.get("shortName", kwargs.get("canonicalName"))
+                raise ValueError(
+                    f"Ambiguous shortName {requested_name!r}; readable names: "
+                    + ", ".join(candidates)
+                    + "; exact identities: "
+                    + ", ".join(sorted(identities))
+                )
+        return matches
 
     def write(self, msg):
         """
@@ -687,6 +727,11 @@ def msgs_from_index(index: dict, filehandle=None):
       preserve message order.
     """
     n = len(index["section4"])
+    for section in index["section4"]:
+        if len(section) > 1:
+            issue = tables.native_template_issue(int(section[1]), g2clib.__version__)
+            if issue:
+                raise UnsupportedProductDefinitionTemplateError(issue)
 
     def _expand(lst):
         if len(lst) < n:
@@ -703,6 +748,27 @@ def msgs_from_index(index: dict, filehandle=None):
         index["bmapflag"],
     )
     msgs = [Grib2Message(*sections) for sections in zipped]
+
+    coordinates = index.get("coordlist")
+    if coordinates is None and any(msg.section4[0] for msg in msgs):
+        if filehandle is None:
+            raise ValueError("Index lacks optional Section 4 coordinates; rebuild it from the GRIB2 file.")
+        position = filehandle.tell()
+        try:
+            coordinates = []
+            for msg, offsets, sizes in zip(msgs, index["sectionOffset"], index["sectionSize"]):
+                if msg.section4[0]:
+                    filehandle.seek(offsets[4])
+                    section = filehandle.read(sizes[4])
+                    coordinates.append(g2clib.unpack4(section)[2])
+                else:
+                    coordinates.append(np.zeros(0, dtype=np.float32))
+        finally:
+            filehandle.seek(position)
+    if coordinates is not None:
+        for msg, coordlist in zip(msgs, coordinates):
+            msg._coordlist = np.asarray(coordlist, dtype=np.float32).copy()
+            msg._signature = msg._generate_signature()
 
     if filehandle is not None:
         for n, (msg, offset, secpos) in enumerate(zip(msgs, index["offset"], index["sectionOffset"])):
@@ -759,8 +825,8 @@ class Grib2Message:
 
     def __new__(
         self,
-        section0: NDArray = np.array([struct.unpack(">I", b"GRIB")[0], 0, 0, 2, 0]),
-        section1: NDArray = np.zeros((13), dtype=np.int64),
+        section0: Optional[NDArray] = None,
+        section1: Optional[NDArray] = None,
         section2: Optional[bytes] = None,
         section3: Optional[NDArray] = None,
         section4: Optional[NDArray] = None,
@@ -768,6 +834,10 @@ class Grib2Message:
         *args,
         **kwargs,
     ):
+        if section0 is None:
+            section0 = np.array([struct.unpack(">I", b"GRIB")[0], 0, 0, 2, 0])
+        if section1 is None:
+            section1 = np.zeros((13), dtype=np.int64)
         if np.all(section1 == 0):
             try:
                 # Python >= 3.10
@@ -983,6 +1053,169 @@ class _Grib2Message:
         self.bitmap = None
 
     @property
+    def variableIdentity(self):
+        """Experimental structured variable identity for supported layouts."""
+        from .chemistry_identity import identity_from_message
+
+        return identity_from_message(self)
+
+    @property
+    def chemistryName(self):
+        """Human chemistry concept and provenance for this message's selectors."""
+        from .chemistry_identity import chemistry_name_from_message
+
+        result, suffix = chemistry_name_from_message(self)
+        return result
+
+    @property
+    def chemShortName(self):
+        """Human-readable short name for the chemical species or aerosol type."""
+        result = self.chemistryName
+        if result is None or result.status != "defined" or result.short_name is None:
+            return None
+        return result.short_name
+
+    @property
+    def chemName(self):
+        """Full human-readable name for the chemical species or aerosol type."""
+        result = self.chemistryName
+        if result is None or result.status != "defined":
+            return None
+        return result.name
+
+    @property
+    def canonicalName(self):
+        """Readable chemistry name; exact reversible identity is `variableIdentity`."""
+        if not self._isChemistryVariable:
+            return self.variableIdentity.short_name
+        from .tables.curated_product_names import curated_product_name
+
+        product_name = curated_product_name(self.variableIdentity)
+        if product_name is not None:
+            return product_name
+        from .chemistry_identity import chemistry_name_from_message
+
+        result, suffix = chemistry_name_from_message(self)
+        definition = self.parameterDefinition
+        is_aerosol_template = "typeOfAerosol" in self.__dataclass_fields__
+        is_ncep_chemistry = int(self.section4[2]) == 20 and int(self.section0[2]) == 0
+        if is_ncep_chemistry:
+            from .tables.chemistry_names import (
+                ncep_aerosol_product_token,
+                ncep_quantity_species_name,
+                ncep_chemical_product_token,
+            )
+
+            if definition.status not in {"defined", "version-unverified"}:
+                species = getattr(result, "short_name", None) or "chemistry"
+                if species.startswith("aer_"):
+                    species = species[4:]
+                name = f"unmapped_{species}"
+            elif is_aerosol_template and "typeOfAerosol" in self.__dataclass_fields__:
+                value = self.typeOfAerosol
+                aerosol_code = int(value.value if hasattr(value, "value") else value)
+                species = ncep_aerosol_product_token(aerosol_code)
+                name = ncep_quantity_species_name(int(self.section4[3]), species, definition.abbreviation or "")
+            else:
+                value = getattr(self, "constituentType", 65535)
+                constituent = int(value.value if hasattr(value, "value") else value)
+                species = ncep_chemical_product_token(constituent) or "unknownSpecies"
+                name = ncep_quantity_species_name(int(self.section4[3]), species, definition.abbreviation or "")
+        elif definition.abbreviation and definition.status in {"defined", "version-unverified"}:
+            alias = definition.abbreviation
+        else:
+            if self.pdtn in tables.CHEMICAL_PDTNS or self._isChemical:
+                alias = tables._build_chemical_shortname(self)
+            elif self._isAerosol:
+                alias = tables._build_aerosol_shortname(self)
+            else:
+                alias = self._varinfo[2]
+            if not alias or "param" in alias.lower():
+                alias = None
+        if is_ncep_chemistry:
+            name = f"{name}{suffix}"
+        elif result is None or result.status != "defined" or result.short_name is None:
+            name = alias or "unmapped_chemistry"
+        elif alias == result.short_name or (alias and alias.startswith(result.short_name + "_")):
+            name = f"{alias}{suffix}"
+        else:
+            species_name = result.short_name
+            if is_aerosol_template and int(self.section4[2]) == 20 and species_name.startswith("aer_"):
+                species_name = species_name[4:]
+            name = f"{alias}_{species_name}{suffix}" if alias else f"unmapped_{species_name}{suffix}"
+        qualifiers = []
+        statistical_process = getattr(self, "statisticalProcess", None)
+        if statistical_process is not None:
+            code = int(statistical_process.value if hasattr(statistical_process, "value") else statistical_process)
+            if code != 0:
+                description = getattr(statistical_process, "definition", None)
+                if description:
+                    qualifiers.append(description.lower().replace(" ", "_"))
+        statistical_operation = getattr(self, "typeOfStatisticalProcessing", None)
+        if statistical_operation is not None:
+            code = int(statistical_operation.value if hasattr(statistical_operation, "value") else statistical_operation)
+            if code != 0:
+                description = getattr(statistical_operation, "definition", None)
+                if description:
+                    qualifiers.append(description.lower().replace(" ", "_"))
+        spatial_points = getattr(self, "numberOfDataPointsForSpatialProcessing", None)
+        if spatial_points is not None and int(spatial_points) > 0:
+            qualifiers.append(f"{int(spatial_points)}_points")
+        source_sink = getattr(self, "sourceSinkIndicator", None)
+        if source_sink is not None:
+            code = int(source_sink.value if hasattr(source_sink, "value") else source_sink)
+            if code != 255:
+                from .tables.chemistry_names import _readable_slug, resolve_source_sink_description
+
+                description, _, status = resolve_source_sink_description(
+                    code,
+                    center=int(self.section1[0]),
+                    subcenter=int(self.section1[1]),
+                    master_version=int(self.section1[2]),
+                    local_version=int(self.section1[3]),
+                )
+                if status == "defined" and description:
+                    if int(self.section4[2]) == 20:
+                        qualifiers.append(f"{_readable_slug(description)}_s{code}")
+                    else:
+                        qualifiers.append(_readable_slug(description))
+        return "_".join([name, *qualifiers]) if name and qualifiers else name
+
+    def resolve_parameter(self, registry=None):
+        """Resolve parameter metadata using this message's table context."""
+        return tables.resolve_parameter(
+            self.section0[2],
+            self.section4[2],
+            self.section4[3],
+            center=self.section1[0],
+            subcenter=self.section1[1],
+            master_version=self.section1[2],
+            local_version=self.section1[3],
+            registry=registry,
+        )
+
+    @property
+    def parameterDefinition(self):
+        """Context-aware parameter definition and source information."""
+        return self.resolve_parameter()
+
+    def resolve_code(self, table, code, registry=None):
+        """Resolve a code-table value using this message's table context."""
+        return tables.resolve_code(
+            table,
+            code,
+            center=self.section1[0],
+            subcenter=self.section1[1],
+            master_version=self.section1[2],
+            local_version=self.section1[3],
+            registry=registry,
+        )
+
+    @property
+    def _isChemistryVariable(self):
+        return self._isAerosol or self._isChemical or (int(self.section0[2]) == 0 and self.parameterCategory in {13, 14, 20})
+
+    @property
     def _isNDFD(self):
         """Check if GRIB2 message is from NWS NDFD"""
         return np.all(self.section1[0:2] == [8, 65535])
@@ -1121,7 +1354,7 @@ class _Grib2Message:
 
     def _generate_signature(self):
         """Generature SHA-1 hash string from GRIB2 integer sections."""
-        return hashlib.sha1(
+        digest = hashlib.sha1(
             np.concatenate(
                 (
                     self.section0,
@@ -1131,7 +1364,9 @@ class _Grib2Message:
                     self.section5,
                 )
             )
-        ).hexdigest()
+        )
+        digest.update(self._coordlist.tobytes())
+        return digest.hexdigest()
 
     def attrs_by_section(self, sect: int, values: bool = False):
         """
@@ -1203,6 +1438,42 @@ class _Grib2Message:
         It is the user's responsibility to populate the GRIB2 section
         information with appropriate metadata.
         """
+        if len(self.section4) < 2:
+            raise ValueError("Product definition template section is incomplete.")
+        issue = tables.native_template_issue(self.pdtn, g2clib.__version__)
+        if issue:
+            raise UnsupportedProductDefinitionTemplateError(issue)
+        try:
+            minimum_length = templates.pdt_class_by_pdtn(self.pdtn)._len + 2
+        except KeyError as exc:
+            raise ValueError(f"Unsupported product definition template {self.pdtn}.") from exc
+        if len(self.section4) < minimum_length:
+            raise ValueError(
+                f"Product definition template {self.pdtn} requires at least {minimum_length - 2} entries; received {len(self.section4) - 2}."
+            )
+
+        if self.pdtn in {58, 67}:
+            count = int(self.section4[8])
+            if not 0 <= count <= 255 or len(self.section4) < minimum_length + 2 * count:
+                raise ValueError(f"Product definition template 4.{self.pdtn} has incomplete distribution parameters.")
+            if self.pdtn == 67 and self.numberOfTimeRanges != 1:
+                raise UnsupportedProductDefinitionTemplateError("Product definition template 4.67 requires exactly one statistical time range.")
+        if self.pdtn in {8, 42, 43, 46, 47, 78, 79, 82, 83, 84, 85}:
+            range_index = templates.NumberOfTimeRanges._key[self.pdtn] + 2
+            count = int(self.section4[range_index])
+            if not 1 <= count <= 255:
+                raise ValueError("Statistical time range count must be between 1 and 255.")
+            required_length = minimum_length + 6 * (count - 1)
+            if len(self.section4) < required_length:
+                raise ValueError("Product definition template lacks the declared statistical time range entries.")
+
+        try:
+            coordlist = np.asarray(self._coordlist, dtype=np.float32)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("Optional product coordinates must be numeric values.") from exc
+        if coordlist.ndim != 1 or len(coordlist) > 65535:
+            raise ValueError("Optional product coordinates must be a one-dimensional list of at most 65535 values.")
+
         # Create beginning of packed binary message with section 0 and 1 data.
         self._sections = []
         self._msg, self._pos = g2clib.grib2_create(self.indicatorSection[2:4], self.identificationSection)
@@ -1263,7 +1534,7 @@ class _Grib2Message:
             self._msg,
             self.pdtn,
             self.productDefinitionTemplate,
-            self._coordlist,
+            coordlist,
             self.drtn,
             self.dataRepresentationTemplate,
             fld,
@@ -2532,6 +2803,10 @@ def _parse_wgrib2_idx(filehandle):
     return offsets
 
 
+class UnsupportedProductDefinitionTemplateError(ValueError):
+    """A product definition template cannot be safely decoded."""
+
+
 def build_index(filehandle, offsets=None):
     index = dict()
     index["section0"] = []
@@ -2539,6 +2814,7 @@ def build_index(filehandle, offsets=None):
     index["section2"] = []
     index["section3"] = []
     index["section4"] = []
+    index["coordlist"] = []
     index["section5"] = []
     index["bmapflag"] = []
     index["offset"] = []
@@ -2564,6 +2840,8 @@ def build_index(filehandle, offsets=None):
 
                 _process_message(filehandle, index, pos, header, messages)
                 messages = len(index["offset"])
+            except UnsupportedProductDefinitionTemplateError:
+                raise
             except (struct.error, ValueError):
                 continue
         return index
@@ -2639,7 +2917,24 @@ def _process_message(filehandle, index, pos, header, messages):
             section3 = np.where(section3 == 4294967295, -1, section3)
             index["section3"].append(section3)
         elif secnum == 4:
-            pdtnum, pdt, _, numcoord, _ = g2clib.unpack4(secmsg)
+            if len(secmsg) >= 9:
+                template_number = int.from_bytes(secmsg[7:9], "big")
+                issue = tables.native_template_issue(template_number, g2clib.__version__)
+                if issue:
+                    raise UnsupportedProductDefinitionTemplateError(issue)
+                if template_number in {58, 67}:
+                    if len(secmsg) < 20:
+                        raise ValueError(f"Incomplete product definition template 4.{template_number}.")
+                    parameter_count = secmsg[19]
+                    coordinate_count = int.from_bytes(secmsg[5:7], "big")
+                    if len(secmsg) < (46 if template_number == 58 else 67) + 5 * parameter_count + 4 * coordinate_count:
+                        raise ValueError(f"Incomplete product definition template 4.{template_number}.")
+                    if template_number == 67 and secmsg[50 + 5 * parameter_count] != 1:
+                        raise UnsupportedProductDefinitionTemplateError(
+                            "Product definition template 4.67 requires exactly one statistical time range."
+                        )
+            pdtnum, pdt, coordlist, numcoord, _ = g2clib.unpack4(secmsg)
+            index["coordlist"].append(coordlist)
             section4 = np.concatenate((np.array((numcoord, pdtnum)), pdt.tolist()))
             index["section4"].append(section4)
         elif secnum == 5:
