@@ -59,8 +59,8 @@ The WMO parameter modules are generated from checked-in source CSVs. Run `python
 ## Human-readable chemistry names and exact identity
 
 `message.chemShortName` and `message.chemName` expose the mapped chemical or
-aerosol concept. For NCEP category 20 fields without an exact ecCodes-style
-product name, `message.canonicalName` combines a compact quantity token with a
+aerosol concept. For NCEP category 20 fields without a more specific product
+name, `message.canonicalName` combines a compact quantity token with a
 species token derived from the active parameter and species tables. Examples
 include `emisCO2`, `drydepNH4`, `wetdepLSNH4`, and `grossprodNO2`. Aerosol species
 use readable tokens such as `DU`, `SO4Dry`, `OC`, and `SOAbio`; size and
@@ -77,14 +77,20 @@ matter (PM2.5). NAQFC is an end-to-end sample for NCEP chemistry, not a separate
 naming rule: the mappings are selected from the GRIB producer and table context
 shared with GEFS/GFS.
 
-Aerosol optical fields with exact product names retain concise ecCodes-style
-names such as `aod550`, `duaod550`, `ssa340`, and `asy340`. Unmapped optical
+Aerosol optical fields with defined product names use concise names such as
+`aod550`, `duaod550`, `ssa340`, and `asy340`. Other optical
 products follow the same quantity-plus-species fallback; for example, Angstrom
 exponent for total aerosol at 440–870 nm is `angstromTotal_440nm_870nm`.
 One-sided wavelength intervals retain their interval meaning in the name and
 when assigned back to a message.
 
-Runtime chemistry names use the standalone ecCodes chemistry-name vocabulary where an ecCodes concept matches, with NCEP/WMO descriptions and formulas as fallbacks. The ecCodes concepts are stored independently in `src/grib2io/tables/_eccodes_chemistry_names.py`; there is no checked-in file joining those names to NCEP constituent codes. Generate a current joined NCEP/ecCodes inventory on demand with `python make_grib2_tables/generate_ncep_chemistry_crosswalk.py --output /tmp/ncep-ecmwf-chemistry-crosswalk.csv`. Because the generator reads the current NCEP table modules and snapshots, regenerate the inventory after updating NCEP tables. Regenerate the standalone concept data with `python make_grib2_tables/generate_eccodes_chemistry_names.py --check` and the NCEP aerosol/source-sink table data with `python make_grib2_tables/generate_chemistry_names.py`.
+Readable names are resolved at runtime from the message's parameter, species,
+source/sink, size, wavelength, and producer context. NCEP/WMO table descriptions
+and chemical formulas provide readable fallbacks when a more specific product
+name is unavailable. The on-demand [chemistry name inventory](chemistry-name-inventory.md)
+summarizes defined parameter, species, and source/sink combinations. Regenerate
+it after updating the bundled tables. The NCEP aerosol and source/sink table
+data can be regenerated with `python make_grib2_tables/generate_chemistry_names.py`.
 
 `message.variableIdentity` remains the immutable, exact, reversible identity.
 Its `.short_name` serialization uses the versioned `chem1_` encoding. Use that
