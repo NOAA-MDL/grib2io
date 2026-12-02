@@ -1,10 +1,9 @@
 """Generated from NCEP GRIB2 Code Tables 4.233 and 4.238. Do not edit.
 
-Snapshot date: 2026-11-30; source tables revised 2026-06-11 and 2025-09-16.
 Regenerate with make_grib2_tables/generate_chemistry_names.py.
 """
 
-NCEP_AEROSOL_SOURCE = "NCEP GRIB2 Code Table 4.233 (2026-11-30 snapshot)"
+NCEP_AEROSOL_SOURCE = "NCEP GRIB2 Code Table 4.233 (https://www.nco.ncep.noaa.gov/pmb/docs/grib2/grib2_doc/grib2_table4-233.shtml)"
 NCEP_AEROSOL_NAMES = (
     (0, "Ozone"),
     (1, "Water Vapor"),
@@ -639,7 +638,7 @@ NCEP_AEROSOL_RESERVED = (
     (62301, 62399),
     (62412, 62999),
 )
-NCEP_SOURCE_SINK_SOURCE = "NCEP GRIB2 Code Table 4.238 (2026-11-30 snapshot)"
+NCEP_SOURCE_SINK_SOURCE = "NCEP GRIB2 Code Table 4.238 (https://www.nco.ncep.noaa.gov/pmb/docs/grib2/grib2_doc/grib2_table4-238.shtml)"
 NCEP_SOURCE_SINK_NAMES = (
     (1, "Aviation"),
     (2, "Lightning"),
