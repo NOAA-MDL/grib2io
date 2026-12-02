@@ -1,0 +1,43 @@
+NOAA NAQFC AQMv7, CONUS, 2024-05-14 06 UTC, first message only.
+Downloaded 2026-11-30 using HTTP Range, from NOAA public S3 archive.
+Each file preserves the first complete GRIB2 message.
+
+naqfc-20240514-o3.grib2
+Source: https://noaa-nws-naqfc-pds.s3.amazonaws.com/AQMv7/CS/20240514/06/aqm.t06z.ave_1hr_o3.20240514.227.grib2
+Bytes: 1230501
+SHA-256: 314f6efd52255d04dda9c0c91a93dba383eef1b0ad3f6d8d0e726056fc702c42
+Section 0 discipline 0; Section 1 center 7, subcenter 0, master 2, local 1.
+Section 4 PDT 8, category 14, parameter 193.
+
+naqfc-20240514-pm25.grib2
+Source: https://noaa-nws-naqfc-pds.s3.amazonaws.com/AQMv7/CS/20240514/06/aqm.t06z.ave_1hr_pm25.20240514.227.grib2
+Bytes: 904774
+SHA-256: 18f53d501b65ba0e6f6c1739f83483bf9b551f683d4040cc48cf739497e972f7
+Section 0 discipline 0; Section 1 center 7, subcenter 0, master 2, local 1.
+Section 4 PDT 8, category 13, parameter 193.
+
+Record counts and Section 4 octets independently verified from GRIB framing.
+GCAFS producer samples and an independent external decoder remain to be obtained.
+
+Independent inventory: ecCodes 2.50.0, 2026-11-30.
+Each NAQFC file contains one message. ecCodes reports centre kwbc (7),
+subcentre 0, master table 2, local table 1, discipline 0, PDT 8.
+For ozone it reports category 14, parameter 193, shortName ozcon, units ppb.
+For PM2.5 it reports category 13, parameter 193, shortName pmtf,
+units (10**-6 g) m**-3.
+
+Bundled GEFS subset, from repository commit 8c0660e:
+tests/input_data/gefs.chem.t00z.a2d_0p25.f000.grib2_subset
+Size 2193937 bytes.
+SHA-256: 862b9f7882f1f7a0cb059a893ce10432fce20954e3fb64e755b34d1cd81ccbb6
+Original source URL and original acquisition date are not recorded in repository.
+Independent ecCodes inventory: 31 messages, centre kwbc, subcentre 0,
+master table 2, local table 1, discipline 0, PDT 48.
+Category/parameter and counts: 13/192: 2; 13/193: 3; 20/1: 7;
+20/102: 11; 20/103: 1; 20/104: 1; 20/112: 6.
+ecCodes 2.50.0 returned unknown for several GEFS optical parameters.
+
+GCAFS public producer GRIB2 samples were sought on 2026-11-30. No verifiable
+sample source was located. The constructed field arrays in
+tests/test_chemistry_templates.py are synthetic and are not GCAFS observations.
+GCAFS compatibility remains unverified and release work must seek real samples.

@@ -1,0 +1,6 @@
+ID,Title_en,SubTitle_en,CodeFlag,Value,MeaningParameterDescription_en,Note_en,noteIDs,UnitComments_en,Status
+tmp-id,Presence of aerosol,,0,,Aerosol not present,,,,Operational
+tmp-id,Presence of aerosol,,1,,Aerosol present,,,,Operational
+tmp-id,Presence of aerosol,,2-191,,Reserved,,,,Operational
+tmp-id,Presence of aerosol,,192-254,,Reserved for local use,,,,Operational
+tmp-id,Presence of aerosol,,255,,Missing,,,,Operational

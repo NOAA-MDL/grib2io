@@ -1322,17 +1322,31 @@ def test_variables(request):
     grib_file = grib2io.open(datadir / TEST_FILE)
 
     testkeys = [k for k in test_dict.keys()]
+    seen_names = set()
 
     for index, k in enumerate(testkeys):
-        print(f"shortName = {k}")
-        msg = grib_file.select(shortName=k)[0]
+        expected = test_dict[k]
+        parameter_number = int(section4_eval[k][3])
+        msg = next(
+            message
+            for message in grib_file
+            if message.parameterCategory == expected["parameterCategory"]
+            and message.parameterNumber == parameter_number
+            and message.typeOfAerosol.value == expected["typeOfAerosol"]
+            and message.scaledValueOfFirstSize == expected["scaledValueOfFirstSize"]
+            and message.scaledValueOfFirstWavelength == expected["scaledValueOfFirstWavelength"]
+            and message.scaledValueOfSecondWavelength == expected["scaledValueOfSecondWavelength"]
+        )
+        assert msg.shortName not in seen_names
+        seen_names.add(msg.shortName)
+        assert grib_file.select(shortName=msg.shortName)[0] is msg
         np.testing.assert_array_equal(section4_eval[k], msg.section4)
-        assert msg.scaledValueOfFirstWavelength == test_dict[k]["scaledValueOfFirstWavelength"]
-        assert msg.scaledValueOfSecondWavelength == test_dict[k]["scaledValueOfSecondWavelength"]
+        assert msg.scaledValueOfFirstWavelength == expected["scaledValueOfFirstWavelength"]
+        assert msg.scaledValueOfSecondWavelength == expected["scaledValueOfSecondWavelength"]
 
-        assert msg.typeOfFirstFixedSurface.value == test_dict[k]["typeOfFirstFixedSurface"]
-        assert msg.typeOfAerosol == test_dict[k]["typeOfAerosol"]
+        assert msg.typeOfFirstFixedSurface.value == expected["typeOfFirstFixedSurface"]
+        assert msg.typeOfAerosol == expected["typeOfAerosol"]
         assert msg._isAerosol
-        assert msg.parameterCategory == test_dict[k]["parameterCategory"]
-        assert msg.units == test_dict[k]["units"]
-        assert msg.fullName == test_dict[k]["fullName"]
+        assert msg.parameterCategory == expected["parameterCategory"]
+        assert msg.units == expected["units"]
+        assert msg.fullName == expected["fullName"]

@@ -15,6 +15,7 @@ from .section6 import *  # noqa: F403
 from .originating_centers import *  # noqa: F403
 from .ndfd_additionals import *  # noqa: F403
 from .cf import *  # noqa: F403
+from ._wmo_v37 import DISTRIBUTION_FUNCTIONS as table_4_240
 
 _varinfo_tables_datastore = {}
 
@@ -73,7 +74,8 @@ def get_table(table: str, expand: bool = False) -> dict:
                     irng = [int(i) for i in k.split("-")]
                     for i in range(irng[0], irng[1] + 1):
                         _tbl[str(i)] = v
-                else:
+            for k, v in tbl.items():
+                if "-" not in k:
                     _tbl[k] = v
             tbl = _tbl
         return tbl
@@ -108,11 +110,16 @@ def get_value_from_table(
         value = str(value)
         return tbl[value]
     except KeyError:
-        for k in tbl.keys():
+        try:
+            numeric_value = int(value)
+        except ValueError:
+            return None
+        for k in tbl:
             if "-" in k:
                 bounds = k.split("-")
-                if value >= bounds[0] and value <= bounds[1]:
-                    return tbl[k]
+                if len(bounds) == 2 and all(bound.isdigit() for bound in bounds):
+                    if int(bounds[0]) <= numeric_value <= int(bounds[1]):
+                        return tbl[k]
         return None
 
 
@@ -295,8 +302,17 @@ def get_wgrib2_level_string(pdtn: int, pdt: ArrayLike) -> str:
     lvlstr = ""
     if pdtn == 32:
         return "no_level"
-    elif pdtn == 48:
-        idxs = slice(20, 26)
+    elif pdtn in {58, 67}:
+        count = int(pdt[6])
+        if not 0 <= count <= 255 or len(pdt) < (23 if pdtn == 58 else 34) + 2 * count:
+            raise ValueError("Incomplete distribution product definition template.")
+        start = 14 + 2 * count
+        idxs = slice(start, start + 6)
+    elif pdtn in AEROSOL_PDTNS or pdtn in CHEMICAL_PDTNS:
+        from .. import templates
+
+        start = templates.TypeOfFirstFixedSurface._key[pdtn]
+        idxs = slice(start, start + 6)
     else:
         idxs = slice(9, 15)
     type1, sfac1, sval1, type2, sfac2, sval2 = map(int, pdt[idxs])
@@ -376,7 +392,7 @@ def _build_chemical_shortname(obj) -> str:
         parts.append(source_sink)
 
     if not parts:
-        return get_varinfo_from_table(obj.section0[2], *obj.section4[2:4], isNDFD=obj._isNDFD)[2]
+        return obj._varinfo[2]
 
     return "_".join(parts)
 
@@ -501,7 +517,7 @@ def _build_aerosol_shortname(obj) -> str:
             parts.append(source_sink)
         shortname = "_".join(parts) if len(parts) > 1 else parts[0]
     else:
-        return get_varinfo_from_table(obj.section0[2], *obj.section4[2:4], isNDFD=obj._isNDFD)[2]
+        return obj._varinfo[2]
 
     return shortname
 
@@ -538,3 +554,27 @@ def get_table_names(var_tables: bool = False) -> tuple:
         tables.extend(vt)
 
     return tuple(sorted(tables))
+
+
+from .parameter_registry import (  # noqa: E402
+    CodeDefinition,
+    CodeTableEntry,
+    CodeTableRegistry,
+    ParameterDefinition,
+    ParameterRegistry,
+    ParameterTableEntry,
+    iter_code_overlays,
+    iter_code_table,
+    iter_parameter_overlays,
+    iter_parameter_table,
+    resolve_code,
+    resolve_parameter,
+)
+
+from .chemistry_combinations import (  # noqa: E402
+    describe_chemistry_template,
+    iter_chemistry_selector_entries,
+    native_template_issue,
+    validate_chemistry_combination,
+)
+from .chemistry_names import ChemistryName, resolve_chemistry_name  # noqa: E402

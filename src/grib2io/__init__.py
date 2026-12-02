@@ -9,6 +9,7 @@ from ._grib2io import (
     __doc__,
 )
 from . import tables, templates, utils
+from .chemistry_identity import VariableIdentity
 
 try:
     from . import __config__
@@ -44,6 +45,7 @@ __all__ = [
     "Grib2Message",
     "_Grib2Message",
     "Grib2GridDef",
+    "VariableIdentity",
     "msgs_from_index",
     "__doc__",
 ]
