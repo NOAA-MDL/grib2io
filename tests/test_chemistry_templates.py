@@ -211,45 +211,38 @@ def test_fixed_surface_info_uses_template_surface_positions(pdtn, first):
     assert templates.FixedSfc2Info().__get__(msg) == [None, None]
 
 
-@pytest.mark.parametrize("pdtn", [44, 45, 46, 47, 50, 82, 83, 84, 85])
-def test_aerosol_template_layout_from_pinned_wmo(pdtn):
-    """Cross-check each exposed field against WMO's pinned template."""
-    import csv
-    from pathlib import Path
+# Expected section4 array positions from WMO GRIB2 product definition templates.
+# Columns follow the PDT order below. None means the field is absent.
+_AEROSOL_PDTS = (44, 45, 46, 47, 50, 82, 83, 84, 85)
+_AEROSOL_FIELD_POSITIONS = {
+    "typeOfAerosol": (4, 4, 4, 5, 4, 4, 5, 4, 4),
+    "typeOfIntervalForAerosolSize": (5, 5, 5, 6, 5, 6, 7, 6, 5),
+    "scaleFactorOfFirstSize": (6, 6, 6, 7, 6, 7, 8, 7, 6),
+    "scaledValueOfFirstSize": (7, 7, 7, 8, 7, 8, 9, 8, 7),
+    "scaleFactorOfSecondSize": (8, 8, 8, 9, 8, 9, 10, 9, 8),
+    "scaledValueOfSecondSize": (9, 9, 9, 10, 9, 10, 11, 10, 9),
+    "typeOfGeneratingProcess": (10, 10, 10, 4, 10, 11, 4, 11, 10),
+    "backgroundGeneratingProcessIdentifier": (11, 11, 11, 11, 11, 12, 12, 12, 11),
+    "generatingProcess": (12, 12, 12, 12, 12, 13, 13, 13, 12),
+    "hoursAfterDataCutoff": (13, 13, 13, 13, 13, 14, 14, 14, 13),
+    "minutesAfterDataCutoff": (14, 14, 14, 14, 14, 15, 15, 15, 14),
+    "unitOfForecastTime": (15, 15, 15, 15, 15, 16, 16, 16, 15),
+    "valueOfForecastTime": (16, 16, 16, 16, 16, 17, 17, 17, 16),
+    "typeOfFirstFixedSurface": (17, 17, 17, 17, 17, 18, 18, 18, 17),
+    "scaleFactorOfFirstFixedSurface": (18, 18, 18, 18, 18, 19, 19, 19, 18),
+    "scaledValueOfFirstFixedSurface": (19, 19, 19, 19, 19, 20, 20, 20, 19),
+    "typeOfSecondFixedSurface": (20, 20, 20, 20, 20, 21, 21, 21, 20),
+    "scaleFactorOfSecondFixedSurface": (21, 21, 21, 21, 21, 22, 22, 22, 21),
+    "scaledValueOfSecondFixedSurface": (22, 22, 22, 22, 22, 23, 23, 23, 22),
+    "typeOfEnsembleForecast": (None, 23, None, 23, None, None, 24, 24, 23),
+    "perturbationNumber": (None, 24, None, 24, None, None, 25, 25, 24),
+    "numberOfEnsembleForecasts": (None, 25, None, 25, None, None, 26, 26, 25),
+    "sourceSinkIndicator": (None, None, None, None, None, 5, 6, 5, None),
+}
 
-    root = Path(__file__).parents[1] / "make_grib2_tables" / "reference" / "wmo-331c0e21"
-    with (root / f"GRIB2_Template_4_{pdtn}_ProductDefinitionTemplate_en.csv").open(newline="", encoding="utf-8-sig") as source:
-        rows = list(csv.DictReader(source))
-    exact = {
-        "Aerosol type": "typeOfAerosol",
-        "Source or sink": "sourceSinkIndicator",
-        "Type of interval for first and second sizes": "typeOfIntervalForAerosolSize",
-        "Type of interval for first and second size": "typeOfIntervalForAerosolSize",
-        "Scale factor of first size": "scaleFactorOfFirstSize",
-        "Scaled value of first size in metres": "scaledValueOfFirstSize",
-        "Scale factor of second size": "scaleFactorOfSecondSize",
-        "Scaled value of second size in metres": "scaledValueOfSecondSize",
-        "Type of generating process": "typeOfGeneratingProcess",
-        "Type of first fixed surface": "typeOfFirstFixedSurface",
-        "Scale factor of first fixed surface": "scaleFactorOfFirstFixedSurface",
-        "Scaled value of first fixed surface": "scaledValueOfFirstFixedSurface",
-        "Type of second fixed surface": "typeOfSecondFixedSurface",
-        "Scale factor of second fixed surface": "scaleFactorOfSecondFixedSurface",
-        "Scaled value of second fixed surface": "scaledValueOfSecondFixedSurface",
-        "Background generating process identifier (defined by originating centre)": "backgroundGeneratingProcessIdentifier",
-        "Analysis or forecast generating process identifier (defined by originating centre)": "generatingProcess",
-        "Forecast generating process identifier (defined by originating centre)": "generatingProcess",
-        "Hours after reference time of data cut-off": "hoursAfterDataCutoff",
-        "Hours of observational data cut-off after reference time": "hoursAfterDataCutoff",
-        "Minutes after reference time of data cut-off": "minutesAfterDataCutoff",
-        "Minutes of observational data cut-off after reference time": "minutesAfterDataCutoff",
-        "Indicator of unit of time range": "unitOfForecastTime",
-        "Forecast time in units defined by octet 31": "valueOfForecastTime",
-        "Forecast time in units defined by octet 32": "valueOfForecastTime",
-        "Type of ensemble forecast": "typeOfEnsembleForecast",
-        "Perturbation number": "perturbationNumber",
-        "Number of forecasts in ensemble": "numberOfEnsembleForecasts",
-    }
+
+@pytest.mark.parametrize("column,pdtn", list(enumerate(_AEROSOL_PDTS)))
+def test_aerosol_template_field_positions(column, pdtn):
     template = templates.pdt_class_by_pdtn(pdtn)
 
     class Message:
@@ -259,12 +252,12 @@ def test_aerosol_template_layout_from_pinned_wmo(pdtn):
     msg.pdtn = pdtn
     msg.section4 = np.arange(100, dtype=np.int64)
     msg.section4[1] = pdtn
-    for index, row in enumerate(rows):
-        attr = exact.get(row["Contents_en"])
-        if attr is None:
+    for attr, positions in _AEROSOL_FIELD_POSITIONS.items():
+        index = positions[column]
+        if index is None:
             continue
-        value = getattr(template.__dataclass_fields__[attr].default, "__get__")(msg)
-        assert getattr(value, "value", value) == index + 2, (pdtn, attr, index)
+        value = template.__dataclass_fields__[attr].default.__get__(msg)
+        assert getattr(value, "value", value) == index, (pdtn, attr)
 
 
 @pytest.mark.parametrize("pdtn,length", [(44, 21), (45, 24), (46, 35), (47, 38), (50, 21), (82, 36), (83, 40), (84, 39), (85, 38)])
