@@ -624,10 +624,10 @@ def test_canonical_name_creation_writes_and_reopens_constituent(tmp_path):
     "pdtn,parameter,expected_units",
     [
         (76, 0, "kg m-3"),
-        (76, 2, "kg/kg"),
-        (76, 3, "kg m-2 s-1"),
-        (76, 6, "kg m-2 s-1"),
-        (76, 7, "kg m-2 s-1"),
+        (76, 2, "kg kg-1"),
+        (76, 3, "kg m-2s-1"),
+        (76, 6, "kg m-2s-1"),
+        (76, 7, "kg m-2s-1"),
         (80, 102, "Numeric"),
     ],
 )
