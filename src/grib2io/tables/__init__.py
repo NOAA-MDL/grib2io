@@ -15,7 +15,6 @@ from .section6 import *  # noqa: F403
 from .originating_centers import *  # noqa: F403
 from .ndfd_additionals import *  # noqa: F403
 from .cf import *  # noqa: F403
-from ._wmo_v37 import DISTRIBUTION_FUNCTIONS as table_4_240
 
 _varinfo_tables_datastore = {}
 

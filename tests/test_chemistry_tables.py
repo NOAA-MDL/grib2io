@@ -186,101 +186,10 @@ def test_discovered_code_definitions_cannot_mutate_bundled_tables():
     assert tables.get_table("4.230")["0"][0] == entry.definition[0]
 
 
-def test_master_version_37_uses_pinned_wmo_definition():
-    result = tables.resolve_parameter(0, 20, 2, master_version=37)
-    assert result.status == "defined"
-    assert result.description == "Mass mixing ratio (mass fraction in air)"
-    assert result.units == "kg/kg"
-    assert result.abbreviation == "MASSMR"
-    assert "WMO v37" in result.provenance
-
-
-def test_master_version_37_resolves_wmo_reserved_range():
+def test_master_version_37_resolves_bundled_reserved_range():
     result = tables.resolve_parameter(0, 13, 20, master_version=37)
     assert result.status == "reserved"
-    assert "WMO v37" in result.provenance
-
-
-def test_pinned_wmo_snapshot_regenerates_without_network():
-    import subprocess
-    import sys
-    from pathlib import Path
-
-    root = Path(__file__).parents[1]
-    subprocess.run([sys.executable, str(root / "make_grib2_tables" / "generate_wmo_v37.py"), "--check"], cwd=root, check=True)
-
-
-def test_snapshot_check_detects_outdated_generated_file(tmp_path):
-    import shutil
-    import subprocess
-    import sys
-    from pathlib import Path
-
-    root = Path(__file__).parents[1]
-    generator = tmp_path / "make_grib2_tables" / "generate_wmo_v37.py"
-    generator.parent.mkdir()
-    shutil.copyfile(root / "make_grib2_tables" / generator.name, generator)
-    shutil.copytree(root / "make_grib2_tables" / "reference" / "wmo-v37", generator.parent / "reference" / "wmo-v37")
-    output = tmp_path / "src" / "grib2io" / "tables" / "_wmo_v37.py"
-    output.parent.mkdir(parents=True)
-    output.write_text("stale\n")
-    result = subprocess.run([sys.executable, str(generator), "--check"], capture_output=True, text=True)
-    assert result.returncode != 0
-    assert output.read_text() == "stale\n"
-
-
-def test_discover_pinned_versioned_wmo_entries():
-    entries = {entry.code: entry for entry in tables.iter_parameter_table(0, 20, master_version=37)}
-    assert entries["2"].description == "Mass mixing ratio (mass fraction in air)"
-    assert entries["2"].units == "kg/kg"
-    assert entries["2"].abbreviation == "MASSMR"
-    assert "WMO v37" in entries["2"].provenance
-    assert entries["85-99"].status == "reserved"
-
-
-def test_discovery_rejects_unavailable_historical_snapshot():
-    import pytest
-
-    with pytest.raises(ValueError, match="version"):
-        list(tables.iter_parameter_table(0, 20, master_version=2))
-
-
-def test_historical_master_version_does_not_inherit_new_parameter():
-    old = tables.resolve_parameter(0, 20, 84, master_version=22)
-    new = tables.resolve_parameter(0, 20, 84, master_version=37)
-    assert old.status == "reserved"
-    assert "WMO v22" in old.provenance
-    assert new.status == "defined"
-    assert "WMO v37" in new.provenance
-
-
-def test_discover_historical_snapshot_without_network():
-    entries = {entry.code: entry for entry in tables.iter_parameter_table(0, 20, master_version=22)}
-    assert entries["64-99"].status == "reserved"
-    assert "84" not in entries
-    assert "WMO v22" in entries["64-99"].provenance
-
-
-def test_pinned_historical_snapshots_regenerate_without_network():
-    import subprocess
-    import sys
-    from pathlib import Path
-
-    root = Path(__file__).parents[1]
-    subprocess.run([sys.executable, str(root / "make_grib2_tables" / "generate_wmo_historical.py"), "--check"], cwd=root, check=True)
-
-
-def test_every_pinned_historical_table_entry_is_discoverable():
-    from grib2io.tables._wmo_historical import PARAMETERS
-
-    for version, categories in PARAMETERS.items():
-        for category, snapshot in categories.items():
-            entries = {entry.code: entry for entry in tables.iter_parameter_table(0, category, master_version=version)}
-            assert set(entries) == set(snapshot)
-            for code, (description, units) in snapshot.items():
-                assert entries[code].description == description
-                assert entries[code].units == units
-                assert f"WMO v{version}" in entries[code].provenance
+    assert "NCEP" in result.provenance
 
 
 def test_distribution_function_code_table_is_accessible():
@@ -300,12 +209,12 @@ def test_metadata_comparison_handles_unknown_and_string_definitions():
     assert Grib2Metadata(0, table="4.230") == "Ozone"
 
 
-def test_constituent_code_uses_wmo_c14_versioned_snapshot():
+def test_constituent_code_uses_bundled_tables():
     ozone = tables.resolve_code("4.230", 0, master_version=37)
     total = tables.resolve_code("4.233", 62000, master_version=37)
     assert (ozone.status, ozone.description, ozone.formula) == ("defined", "Ozone", "O3")
-    assert (total.status, total.description) == ("defined", "Total aerosol")
-    assert "8d5866c2" in ozone.provenance
+    assert (total.status, total.description) == ("defined", "Total Aerosol")
+    assert "NCEP" in ozone.provenance
 
 
 def test_code_table_local_ranges_require_context_specific_registry():
@@ -318,11 +227,11 @@ def test_code_table_local_ranges_require_context_specific_registry():
     assert tables.resolve_code("4.238", 193, master_version=37, center=99, local_version=1, registry=registry).status == "unknown-local"
 
 
-def test_versioned_code_table_discovery_uses_wmo():
+def test_code_table_discovery_uses_bundled_tables():
     entries = {entry.code: entry for entry in tables.iter_code_table("4.230", master_version=37)}
     assert entries["0"].definition == ("Ozone", "O3")
     assert entries["63000-65534"].status == "local-use"
-    assert "8d5866c2" in entries["0"].provenance
+    assert "NCEP" in entries["0"].provenance
 
 
 def test_missing_and_unverified_historical_constituent_codes():
@@ -390,7 +299,7 @@ def test_unknown_local_constituent_without_ncep_definition_is_not_invented():
 
     local = resolve_chemistry_name({"constituentType": 65507}, center=98, local_version=1)
     assert local.short_name is None
-    assert local.status in {"unknown", "reserved", "version-unverified"}
+    assert local.status == "unknown-local"
 
 
 def test_ncep_organic_matter_name_comes_from_ncep_table():
@@ -408,7 +317,7 @@ def test_chemistry_name_uses_ncep_constituent_formula():
     assert result.short_name == "dst_calc"
     assert result.name == "Calcite"
     assert result.status == "defined"
-    assert result.source.startswith("WMO C-14")
+    assert result.source.startswith("bundled NCEP")
 
 
 def test_species_synonyms_are_keyed_by_ncep_formula_not_constituent_code(monkeypatch):
@@ -438,7 +347,7 @@ def test_chemistry_name_resolution_uses_ncep_provenance_without_external_ids():
 
     result = resolve_chemistry_name({"constituentType": 10007}, center=7, master_version=37)
     assert result.short_name == "CH3CN"
-    assert result.source.startswith("WMO C-14")
+    assert result.source.startswith("bundled NCEP")
     assert not hasattr(result, "chem_id")
 
 
@@ -527,7 +436,7 @@ def test_aerosol_code_uses_wmo_table_outside_ncep_center():
     result = resolve_chemistry_name({"typeOfAerosol": 62001}, center=98, master_version=37)
     assert result.status == "defined"
     assert result.short_name == "aer_dust_dry"
-    assert result.name == "Dust dry"
+    assert result.name == "Dust Dry"
 
 
 def test_ncep_reserved_aerosol_code_keeps_reserved_status_and_provenance():
@@ -566,7 +475,7 @@ def test_source_sink_names_follow_ncep_or_wmo_producer_context():
     wmo = resolve_source_sink_description(12, center=98, master_version=37)
     assert ncep[0] == wmo[0] == "Elevated anthropogenic sources"
     assert "NCEP" in ncep[1]
-    assert "WMO" in wmo[1]
+    assert "NCEP" in wmo[1]
 
 
 def test_chemistry_name_unknown_local_selector_is_explicitly_unmapped():
@@ -665,30 +574,6 @@ def test_producer_registries_load_validated_records_without_global_changes():
                 }
             ]
         )
-
-
-@pytest.mark.parametrize("version", range(22, 37))
-@pytest.mark.parametrize("table", ["4.91", "4.205", "4.240"])
-def test_historical_code_tables_resolve_and_enumerate_pinned_entries(version, table):
-    entries = list(tables.iter_code_table(table, master_version=version))
-    exact = next(entry for entry in entries if entry.code.isdecimal() and entry.status == "defined")
-    resolved = tables.resolve_code(table, int(exact.code), master_version=version)
-    assert resolved.status == "defined"
-    assert resolved.description == exact.definition[0]
-    assert f"v{version}" in resolved.provenance
-
-
-@pytest.mark.parametrize("version", range(24, 37))
-def test_historical_source_sink_table_is_versioned(version):
-    entry = next(e for e in tables.iter_code_table("4.238", master_version=version) if e.code.isdecimal() and e.status == "defined")
-    assert tables.resolve_code("4.238", int(entry.code), master_version=version).description == entry.definition[0]
-
-
-@pytest.mark.parametrize("version", [22, 23])
-def test_historical_absent_source_sink_snapshot_is_unverified(version):
-    assert tables.resolve_code("4.238", 0, master_version=version).status == "version-unverified"
-    with pytest.raises(ValueError, match="snapshot"):
-        list(tables.iter_code_table("4.238", master_version=version))
 
 
 def test_context_filtered_producer_overlay_discovery():

@@ -56,11 +56,7 @@ producer context.
 
 Registries are isolated objects. They do not modify built-in tables. Registration may also constrain `subcenter` and `master_version`. An exact constraint takes precedence over an unconstrained one. If two matches have equal specificity, resolution raises an error rather than choosing one by insertion order.
 
-Standard parameter definitions for discipline 0 and categories 13, 14 and 20 are available against pinned WMO master versions 22 through 37. NCEP abbreviations are supplied separately and their source is included in provenance. For an explicit master version without a pinned snapshot, a current bundled NCEP match is labeled `version-unverified`. It must not be treated as a verified historical definition. If no master version is provided, a current NCEP lookup is returned with its snapshot provenance.
-
-Use `tables.iter_parameter_table(0, 20, master_version=37)` for lazy access to the pinned WMO table, including reserved ranges. Use `tables.iter_parameter_table(0, 20)` for the bundled NCEP snapshot. `tables.iter_code_table("4.230")` enumerates literal entries and ranges from a bundled code table. These enumeration functions expose source entries and do not apply producer context to local-use values.
-
-The WMO parameter modules are generated from checked-in source CSVs. Run `python make_grib2_tables/generate_wmo_v37.py --check` and `python make_grib2_tables/generate_wmo_historical.py --check` to check reproducibility without network access. Master versions before 22, additional built-in producer definitions and broader readable-name mappings remain under development. Code-table overlays are supplied explicitly through `CodeTableRegistry`.
+Parameter and code lookup use the bundled GRIB2 tables. Lookup can report a match as `version-unverified` when the message declares an older master table version. Use `tables.iter_parameter_table(0, 20)` and `tables.iter_code_table("4.230")` to enumerate bundled entries and ranges. Producer overlays can use the master table version as part of their matching context.
 
 ## Human-readable chemistry names and exact identity
 
@@ -141,10 +137,7 @@ checks selector applicability and numeric bounds and returns each resolved
 parameter and qualifier with its own status and provenance. An unknown or
 reserved code remains inspectable and is not evidence that the combination is
 a scientifically defined field. A template can be discoverable even when its
-native layout is unsupported. Versioned snapshots cover tables 4.91, 4.205 and 4.240 for master versions
-22–37, table 4.238 for versions 24–37, and the pinned C-14 constituent tables
-for version 37. Other historical lookups report unavailable or unverified status
-rather than assuming a definition.
+native layout is unsupported.
 
 Native capability is version-specific: g2c 1.7.0 has verified metadata/data
 round trips for PDTs 4.40–4.48 and rejects 4.49, 4.50, 4.58, 4.67 and

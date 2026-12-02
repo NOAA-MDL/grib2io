@@ -23,20 +23,6 @@ def _integer_code(value, name, maximum):
     return value
 
 
-def _wmo_snapshot(version, discipline, category):
-    if discipline != 0 or category not in {13, 14, 20}:
-        return None
-    if version == 37:
-        from ._wmo_v37 import PARAMETERS
-
-        return PARAMETERS[category], "WMO v37 (a367930f8de4f501f81a02085299593885c87057)"
-    if version is not None and 22 <= version <= 36:
-        from ._wmo_historical import COMMITS, PARAMETERS
-
-        return PARAMETERS[version][category], f"WMO v{version} ({COMMITS[version]})"
-    return None
-
-
 @dataclass(frozen=True)
 class ParameterDefinition:
     """A resolved parameter and the source of its definition."""
@@ -191,25 +177,6 @@ def resolve_parameter(discipline, category, code, *, center=None, subcenter=None
                 raise
     table = _varinfo_tables_datastore.get(table_name, {})
     entry = table.get(str(code))
-    snapshot = _wmo_snapshot(master_version, discipline, category) if not is_local else None
-    if snapshot is not None:
-        wmo_table, provenance = snapshot
-        wmo_entry = wmo_table.get(str(code))
-        if wmo_entry is None:
-            for key, candidate in wmo_table.items():
-                bounds = key.split("-")
-                if len(bounds) == 2 and all(bound.isdigit() for bound in bounds):
-                    if int(bounds[0]) <= code <= int(bounds[1]):
-                        wmo_entry = candidate
-                        break
-        if wmo_entry is not None:
-            description, units = wmo_entry
-            status = "reserved" if "reserved" in description.lower() else "defined"
-            abbreviation = entry[2] if entry is not None and status == "defined" and master_version == 37 else None
-            if abbreviation is not None:
-                provenance += "; abbreviation from bundled NCEP GRIB2 tables 37.0.0"
-            return result(ParameterDefinition(discipline, category, code, status, description, units or None, abbreviation, provenance))
-        return result(ParameterDefinition(discipline, category, code, "unknown", provenance=provenance))
     if entry is not None:
         status = "defined"
         if not is_local and master_version is not None and master_version != 37:
@@ -261,28 +228,6 @@ def iter_parameter_table(discipline, category, *, master_version=None):
     table = _varinfo_tables_datastore.get(table_name, {})
     if master_version is not None:
         master_version = _integer_code(master_version, "master table version", 255)
-        snapshot = _wmo_snapshot(master_version, discipline, category)
-        if snapshot is None:
-            raise ValueError("No pinned parameter table snapshot is available for this version and category.")
-        wmo_table, source = snapshot
-        for code, (description, units) in wmo_table.items():
-            label = description.lower()
-            if "local use" in label:
-                status = "local-use"
-            elif "reserved" in label:
-                status = "reserved"
-            elif label == "missing":
-                status = "missing"
-            else:
-                status = "defined"
-            ncep_entry = table.get(code)
-            abbreviation = ncep_entry[2] if ncep_entry is not None and status == "defined" and master_version == 37 else None
-            provenance = source
-            if abbreviation is not None:
-                provenance += "; abbreviation from bundled NCEP GRIB2 tables 37.0.0"
-            yield ParameterTableEntry(code, description, units, abbreviation, status, provenance)
-        return
-
     for code, (description, units, abbreviation) in table.items():
         label = description.lower()
         if "reserved for local use" in label:
@@ -315,13 +260,6 @@ def iter_code_table(table, *, master_version=None):
         raise ValueError("Table identifier must be a string.")
     if master_version is not None:
         master_version = _integer_code(master_version, "master table version", 255)
-        snapshot = _wmo_code_snapshot(master_version, table)
-        if snapshot is None:
-            raise ValueError("No pinned code table snapshot is available for this version.")
-        entries, source = snapshot
-        for code, definition in entries.items():
-            yield CodeTableEntry(table, code, definition, _code_status(definition[0]), source)
-        return
     for code, definition in get_table(table).items():
         meaning = definition[0] if isinstance(definition, (tuple, list)) else definition
         label = str(meaning).lower()
@@ -420,30 +358,9 @@ def _code_status(description):
     return "defined"
 
 
-def _wmo_code_source(table):
-    if table in {"4.230", "4.233"}:
-        return "WMO C-14 v2026-06-01 (8d5866c2a7b4697d0ac9af332a7706ca931f7fff)"
-    return "WMO GRIB2 v37 (a367930f8de4f501f81a02085299593885c87057)"
-
-
-def _wmo_code_snapshot(version, table):
-    if version == 37:
-        from ._wmo_v37 import CODE_TABLES
-
-        entries = CODE_TABLES.get(table)
-        return (entries, _wmo_code_source(table)) if entries is not None else None
-    if version is not None and 22 <= version <= 36:
-        from ._wmo_historical import CODE_TABLES, COMMITS
-
-        entries = CODE_TABLES[version].get(table)
-        if entries is not None:
-            return entries, f"WMO GRIB2 v{version} ({COMMITS[version]})"
-    return None
-
-
 def resolve_code(table, code, *, center=None, subcenter=None, master_version=None, local_version=None, registry=None):
     """Resolve a chemistry code with an explicit master-table version."""
-    from ._wmo_v37 import CODE_TABLES
+    from . import get_table
 
     if not isinstance(table, str):
         raise ValueError("Table identifier must be a string.")
@@ -458,12 +375,10 @@ def resolve_code(table, code, *, center=None, subcenter=None, master_version=Non
         definition = registry.lookup(table, code, center, local_version, subcenter, master_version)
         if definition is not None:
             return replace(definition, **context)
-    if table not in CODE_TABLES:
+    entries = get_table(table)
+    if not entries:
         return CodeDefinition(table, code, "unknown-table", **context)
-    snapshot = _wmo_code_snapshot(master_version, table)
-    if snapshot is None:
-        return CodeDefinition(table, code, "version-unverified", **context)
-    entries, source = snapshot
+    source = "bundled NCEP GRIB2 tables"
     entry = entries.get(str(code))
     if entry is None:
         for key, candidate in entries.items():
@@ -474,10 +389,12 @@ def resolve_code(table, code, *, center=None, subcenter=None, master_version=Non
                     break
     if entry is None:
         return CodeDefinition(table, code, "unknown", provenance=source, **context)
-    description, formula = entry
+    description, formula = entry if isinstance(entry, (tuple, list)) else (entry, None)
     status = _code_status(description)
     if status == "local-use":
         status = "unknown-local"
+    if status == "defined" and master_version not in (None, 37):
+        status = "version-unverified"
     return CodeDefinition(table, code, status, description, formula or None, source, **context)
 
 
