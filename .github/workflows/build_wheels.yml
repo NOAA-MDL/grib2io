@@ -6,6 +6,21 @@ permissions:
   contents: read
 
 jobs:
+  source-install:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install source without system NCEPLIBS-g2c
+        run: |
+          test ! -e /usr/local/include/grib2.h
+          python -m venv /tmp/grib2io-source-env
+          /tmp/grib2io-source-env/bin/python -m pip install .
+          cd /tmp
+          /tmp/grib2io-source-env/bin/python "$GITHUB_WORKSPACE/tests/wheel_smoke.py" "$GITHUB_WORKSPACE/tests/input_data"
+
   build:
     strategy:
       fail-fast: false

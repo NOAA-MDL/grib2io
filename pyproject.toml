@@ -154,6 +154,7 @@ sdist.include = [
   # Files required by the CMake source build.
   "CMakeLists.txt",
   "cmake/**",
+  "ci/build-wheel-deps.sh",
 
   # Equivalent to the MANIFEST.in graft directives.
   "docs/**",
