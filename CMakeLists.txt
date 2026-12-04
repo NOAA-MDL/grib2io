@@ -152,7 +152,7 @@ option(
   ON
 )
 grib2io_env_bool("G2C_STATIC" OFF GRIB2IO_G2C_STATIC)
-grib2io_env_bool("IP_STATIC" OFF GRIB2IO_IP_STATIC)
+set(GRIB2IO_IP_STATIC OFF)
 
 set(_g2c_hints)
 set(_g2c_include_hints)
@@ -209,22 +209,41 @@ find_path(
   grib2.h
   HINTS ${_g2c_include_hints}
   PATH_SUFFIXES include
-  REQUIRED
 )
 if(GRIB2IO_G2C_STATIC)
   grib2io_find_library(
     G2C_LIBRARY
-    REQUIRED STATIC
+    STATIC
     NAMES g2c
     HINTS ${_g2c_hints}
   )
 else()
   grib2io_find_library(
     G2C_LIBRARY
-    REQUIRED
     NAMES g2c
     HINTS ${_g2c_hints}
   )
+endif()
+if(NOT G2C_INCLUDE_DIR OR NOT G2C_LIBRARY)
+  if(GRIB2IO_G2C_STATIC)
+    message(FATAL_ERROR "G2C_STATIC requires an existing static NCEPLIBS-g2c installation")
+  endif()
+  message(STATUS "NCEPLIBS-g2c not found; building bundled GRIB libraries")
+  set(_bundled_prefix "${CMAKE_CURRENT_BINARY_DIR}/grib2io-deps")
+  execute_process(
+    COMMAND "${CMAKE_COMMAND}" -E env "G2C_DIR=${_bundled_prefix}"
+            bash "${CMAKE_CURRENT_SOURCE_DIR}/ci/build-wheel-deps.sh"
+    RESULT_VARIABLE _bundled_result
+  )
+  if(NOT _bundled_result EQUAL 0)
+    message(FATAL_ERROR "Failed to build bundled GRIB libraries")
+  endif()
+  set(G2C_INCLUDE_DIR "${_bundled_prefix}/include")
+  grib2io_find_library(G2C_LIBRARY REQUIRED NAMES g2c HINTS "${_bundled_prefix}/lib")
+  install(DIRECTORY "${_bundled_prefix}/lib/" DESTINATION grib2io/.libs
+          FILES_MATCHING PATTERN "*.so*" PATTERN "*.dylib")
+  install(DIRECTORY "${_bundled_prefix}/share/grib2io-licenses/" DESTINATION grib2io/licenses)
+  set(_grib2io_bundled TRUE)
 endif()
 get_filename_component(G2C_LIBRARY_DIR "${G2C_LIBRARY}" DIRECTORY)
 message(STATUS "Resolved G2C include dir: ${G2C_INCLUDE_DIR}")
@@ -243,7 +262,15 @@ target_include_directories(
   PRIVATE "${G2C_INCLUDE_DIR}" "${NUMPY_INCLUDE_DIR}"
 )
 target_link_libraries(g2clib PRIVATE "${G2C_LIBRARY}")
-set_property(TARGET g2clib PROPERTY INSTALL_RPATH "${G2C_LIBRARY_DIR}")
+if(_grib2io_bundled)
+  if(APPLE)
+    set_property(TARGET g2clib PROPERTY INSTALL_RPATH "@loader_path/.libs")
+  else()
+    set_property(TARGET g2clib PROPERTY INSTALL_RPATH "$ORIGIN/.libs")
+  endif()
+else()
+  set_property(TARGET g2clib PROPERTY INSTALL_RPATH "${G2C_LIBRARY_DIR}")
+endif()
 
 # -----------------------------------------------------------------------------
 # redtoreg extension module
@@ -261,6 +288,7 @@ set(GRIB2IO_HAS_INTERPOLATION OFF)
 set(GRIB2IO_HAS_OPENMP OFF)
 
 if(GRIB2IO_WITH_IP)
+  grib2io_env_bool("IP_STATIC" OFF GRIB2IO_IP_STATIC)
 
   set(_ip_hints)
   set(_ip_include_hints)
@@ -315,23 +343,24 @@ if(GRIB2IO_WITH_IP)
   )
 
   if(GRIB2IO_IP_STATIC)
-    enable_language(Fortran)
     grib2io_find_library(
       IP_LIBRARY
-      REQUIRED STATIC
+      STATIC
       NAMES "ip_d"
       HINTS ${_ip_hints}
     )
   else()
     grib2io_find_library(
       IP_LIBRARY
-      REQUIRED
       NAMES "ip_d"
       HINTS ${_ip_hints}
     )
   endif()
 
   if(IP_INCLUDE_DIR AND IP_LIBRARY)
+    if(GRIB2IO_IP_STATIC)
+      enable_language(Fortran)
+    endif()
     set(GRIB2IO_HAS_INTERPOLATION ON)
     get_filename_component(IP_LIBRARY_DIR "${IP_LIBRARY}" DIRECTORY)
     message(STATUS "Resolved IP include dir: ${IP_INCLUDE_DIR}")
@@ -360,6 +389,7 @@ if(GRIB2IO_WITH_IP)
       message(STATUS "Resolved OpenMP C flags: ${OpenMP_C_FLAGS}")
     endif()
   else()
+    set(GRIB2IO_IP_STATIC OFF)
     message(
       WARNING
       "NCEPLIBS-ip not found. grib2io will build without interpolation support."
@@ -385,6 +415,10 @@ configure_file(
   @ONLY
 )
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/__config__.py" DESTINATION grib2io)
+set(GRIB2IO_NATIVE_LICENSE_DIR "" CACHE PATH "License notices for bundled native libraries")
+if(GRIB2IO_NATIVE_LICENSE_DIR)
+  install(DIRECTORY "${GRIB2IO_NATIVE_LICENSE_DIR}/" DESTINATION grib2io/licenses)
+endif()
 
 message(STATUS "grib2io version: ${GRIB2IO_VERSION}")
 message(STATUS "NCEPLIBS-g2c static: ${GRIB2IO_G2C_STATIC}")
