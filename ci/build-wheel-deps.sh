@@ -31,11 +31,13 @@ build_dependency() {
 }
 
 mkdir -p "$prefix/share/grib2io-licenses"
+build_dependency zlib https://codeload.github.com/madler/zlib/tar.gz/refs/tags/v1.3.1 \
+    17e88863f3600672ab49182f217281b6fc4d3c762bde361935e436a95214d05c LICENSE -DZLIB_BUILD_EXAMPLES=OFF
 build_dependency openjpeg https://codeload.github.com/uclouvain/openjpeg/tar.gz/refs/tags/v2.5.4 \
     a695fbe19c0165f295a8531b1e4e855cd94d0875d2f88ec4b61080677e27188a LICENSE -DBUILD_CODEC=OFF
 build_dependency libpng https://codeload.github.com/pnggroup/libpng/tar.gz/refs/tags/v1.6.54 \
     ba7efce137409079989df4667706c339bebfbb10e9f413474718012a13c8cd4c LICENSE \
-    -DPNG_STATIC=OFF -DPNG_TESTS=OFF -DPNG_TOOLS=OFF -DPNG_FRAMEWORK=OFF
+    -DZLIB_ROOT="$prefix" -DPNG_STATIC=OFF -DPNG_TESTS=OFF -DPNG_TOOLS=OFF -DPNG_FRAMEWORK=OFF
 build_dependency libaec https://codeload.github.com/Deutsches-Klimarechenzentrum/libaec/tar.gz/refs/tags/v1.1.4 \
     7a64324a37f75f96ca8e0f6d1ad9d13057b013bb5a05298c43469f6476a40232 LICENSE.txt
 build_dependency nceplibs-g2c https://codeload.github.com/NOAA-EMC/NCEPLIBS-g2c/tar.gz/refs/tags/v1.8.0 \

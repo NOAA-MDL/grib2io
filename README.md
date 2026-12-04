@@ -65,9 +65,9 @@ conda install -c conda-forge grib2io
 
 ### Build from source
 
-A source build requires a C compiler, CMake 3.18 or newer, zlib headers, curl,
+A source build requires a C compiler, CMake 3.18 or newer, curl,
 and network access. If NCEPLIBS-g2c is not installed, the build downloads and
-bundles it together with OpenJPEG, libpng, and libaec. The Python build backend
+bundles it together with zlib, OpenJPEG, libpng, and libaec. The Python build backend
 installs Cython and NumPy in the isolated build environment. To use an existing
 [NCEPLIBS-g2c](https://github.com/NOAA-EMC/NCEPLIBS-g2c) installation instead,
 install version 1.7.0 or newer with headers from source, from the
