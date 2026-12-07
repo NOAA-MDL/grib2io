@@ -695,7 +695,7 @@ table_4_2_0_14 = {
     "3-191": ["Reserved", "unknown", "unknown"],
     "192-254": ["Reserved for Local Use", "unknown", "unknown"],
     "192": ["Ozone Mixing Ratio", "kg kg-1", "O3MR"],
-    "193": ["Ozone Concentration", "ppb", "OZCON"],
+    "193": ["Ozone Concentration", "ppb", "O3"],
     "194": ["Categorical Ozone Concentration", "Non-Dim", "OZCAT"],
     "195": ["Ozone Vertical Diffusion", "kg kg-1 s-1", "VDFOZ"],
     "196": ["Ozone Production", "kg kg-1 s-1", "POZ"],

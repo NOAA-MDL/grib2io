@@ -3134,3 +3134,24 @@ table_4_5_grib2io_level_name = {
     254: ("highest_top_level_of_supercooled_liquid_water_layer", "grib2io"),
     255: ("missing", "grib2io"),
 }
+
+
+# WMO GRIB2 Code Table 4.240 (particle size distribution).
+table_4_240 = {
+    "0": "No specific distribution function given",
+    "1": "Delta functions with spatially variable concentration and fixed diameters Dl (p1) in metre",
+    "2": "Delta functions with spatially variable concentration and fixed masses Ml (p1) in kg",
+    "3": "Gaussian (normal) distribution with spatially variable concentration and fixed mean diameter Dl (p1) and variance σ (p2)",
+    "4": "Gaussian (normal) distribution with spatially variable concentration, mean diameter and variance",
+    "49152-65534": "Reserved for local use",
+    "5": "Log-normal distribution with spatially variable number density, mean diameter and variance",
+    "6": "Log-normal distribution with spatially variable number density, mean diameter and fixed variance σ (p1)",
+    "65535": "Missing value",
+    "7": "Log-normal distribution with spatially variable number density and mass "
+    "density and fixed variance σ (p1) and fixed particle density ρ (p2)",
+    "8": "No distribution function. The encoded variable is derived from "
+    "variables characterized by type of distribution function of type No. 7 "
+    "(see above) with fixed variance σ (p1) and fixed particle density ρ "
+    "(p2)",
+    "9-49151": "Reserved",
+}
