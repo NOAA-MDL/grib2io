@@ -40,9 +40,9 @@ def test_message_data_garbage_collected(request: pytest.FixtureRequest):
             msg_count += 1
 
             # Drop references to the unpacked array and message before next iteration
-            #del arr
-            #del msg
-            #gc.collect()
+            # del arr
+            # del msg
+            # gc.collect()
 
             current_rss = get_rss_bytes()
             peak_rss = max(peak_rss, current_rss)
@@ -53,9 +53,7 @@ def test_message_data_garbage_collected(request: pytest.FixtureRequest):
 
     # Sanity check: ensure the file has enough messages/data to prove GC
     assert msg_count >= 5, "Test file needs multiple messages to validate GC behavior."
-    assert total_unpacked_bytes > max_single_msg_bytes * 3, (
-        "Total unpacked data must exceed several single messages to detect leaks."
-    )
+    assert total_unpacked_bytes > max_single_msg_bytes * 3, "Total unpacked data must exceed several single messages to detect leaks."
 
     # Allow overhead for Python/NumPy allocator fragmentation, C buffers, and metadata,
     # while ensuring RSS never approaches the cumulative unpacked data size.
