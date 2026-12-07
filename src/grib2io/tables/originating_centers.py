@@ -1,4 +1,4 @@
-_ncep_grib2_table_version = "37.0.0"
+_ncep_grib2_table_version = "38.0.0"
 
 table_originating_centers = {
     "1": "Melbourne",
@@ -314,7 +314,10 @@ table_originating_centers = {
     "321": "State Office for Nuclear Safety (Czech Republic)",
     "322": "Nuclear Regulation Authority (Slovakia)",
     "323": "Weather Prediction Model Intercomparison Project (WP-MIP)",
-    "324-65534": "Reserved",
+    "324": "LAgence Gabonaise dEtudes et dObservations Spatiales (AGEOS, Gabon)",
+    "325": "IGAD Climate Prediction and Applications Centre (ICPAC, Kenya)",
+    "326": "South African National Space Agency (SANSA, South Africa)",
+    "327-65534": "Reserved",
     "65535": "Missing Value",
 }
 

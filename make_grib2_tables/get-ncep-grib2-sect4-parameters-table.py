@@ -37,6 +37,9 @@ for idx, row in df.iterrows():
     parmnum = row["Number"]
     parmname = str(row["Parameter"]).replace("*", "").replace("- Parameter deprecated", "").strip()
     parmname = parmname.replace("'", "")
+    # FIXES
+    parmname = parmname.replace("temperature", "Temperature")
+    # FIXES
     units = str(row["Units"])
     units = re.sub(r"\bnan\b", "unknown", units)
     abbrev = str(row["Abbrev"])

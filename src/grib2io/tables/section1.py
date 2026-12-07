@@ -36,8 +36,9 @@ table_1_0 = {
     "35": "Version Implemented on 19 May 2025",
     "36": "Version Implemented on 17 November 2025",
     "37": "Version Implemented on 1 June 2026",
-    "38": "Pre-operational to be implemented by next amendment",
-    "38-254": "Future Versions",
+    "38": "Version Implemented on 1 December 2026",
+    "39": "Pre-operational to be implemented by next amendment",
+    "40-254": "Future Versions",
     "255": 'Missing"',
 }
 
@@ -96,7 +97,8 @@ table_1_4 = {
     "8": "Event Probability",
     "9": "Experimental Data",
     "10": "ML Based Forecast",
-    "11-191": "Reserved",
+    "11": "Multi-Model Ensemble Forecast Products",
+    "12-191": "Reserved",
     "192-254": "Reserved for Local Use",
     "192": "Experimental Products",
     "255": "Missing",
