@@ -21,6 +21,7 @@ _BASE = {
 }
 
 _BANDS = {
+    "340": (["decimal", 338, 9], ["decimal", 342, 9]),
     "440": (["decimal", 43, 8], ["decimal", 45, 8]),
     "550": (["decimal", 545, 9], ["decimal", 565, 9]),
     "645": (["decimal", 62, 8], ["decimal", 67, 8]),
