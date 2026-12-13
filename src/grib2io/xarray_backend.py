@@ -164,6 +164,7 @@ AVAILABLE_NON_GEO_COORDS = [
     "leadTime",
     "percentileValue",
     "perturbationNumber",
+    "typeOfEnsembleForecast",
     "refDate",
     "thresholdLowerLimit",
     "thresholdUpperLimit",
@@ -189,6 +190,7 @@ AVAILABLE_NON_GEO_DIMS = [
     "leadTime",
     "percentileValue",
     "perturbationNumber",
+    "typeOfEnsembleForecast",
     "refDate",
     "threshold",
     "level",
@@ -1223,11 +1225,24 @@ def filter_index(index: pd.DataFrame, k: str, v: typing.Any) -> pd.DataFrame:
             if getattr(v, "ndim", 1) > 1  # vectorized-indexing
             else _asarray_tuplesafe(v)
         )
+        index_values = index[k]
+        requested = [label.item() if isinstance(label, np.ndarray) and label.ndim == 0 else label]
+        if label.ndim != 0:
+            requested = list(np.ravel(v))
+        if any(isinstance(value, (str, np.str_)) for value in requested):
+
+            def metadata_label(value):
+                if isinstance(value, grib2io.templates.Grib2Metadata):
+                    definition = value.definition
+                    return definition[0] if isinstance(definition, (list, tuple)) else definition
+                return value
+
+            index_values = index_values.map(metadata_label)
         if label.ndim == 0:
             # see https://github.com/pydata/xarray/pull/4292 for details
             label_value = label[()] if label.dtype.kind in "mM" else label.item()
             try:
-                indexer = pd.Index(index[k]).get_loc(label_value)
+                indexer = pd.Index(index_values).get_loc(label_value)
                 if isinstance(indexer, int):
                     index = index.iloc[[indexer]]
                 else:
@@ -1235,7 +1250,7 @@ def filter_index(index: pd.DataFrame, k: str, v: typing.Any) -> pd.DataFrame:
             except KeyError:
                 index = index.iloc[[]]
         else:
-            indexer = pd.Index(index[k]).get_indexer_for(np.ravel(v))
+            indexer = pd.Index(index_values).get_indexer_for(np.ravel(v))
             index = index.iloc[indexer[indexer >= 0]]
 
     return index
@@ -1244,6 +1259,7 @@ def filter_index(index: pd.DataFrame, k: str, v: typing.Any) -> pd.DataFrame:
 def parse_grib_index(
     index: pd.DataFrame,
     filters: typing.Mapping[str, typing.Any] = dict(),
+    allow_variable_statistics: bool = False,
 ) -> typing.Tuple[pd.DataFrame, typing.Dict[str, typing.List[str]], dict, typing.Dict[str, dict]]:
     """
     Apply filters.
@@ -1399,7 +1415,6 @@ def parse_grib_index(
         14,
         42,
         43,
-        45,
         46,
         47,
         61,
@@ -1445,6 +1460,9 @@ def parse_grib_index(
         92,
     }:
         dim_coords["perturbationNumber"] = ["perturbationNumber"]
+        if allow_variable_statistics:
+            index = index.assign(typeOfEnsembleForecast=index.msg.apply(lambda msg: msg.typeOfEnsembleForecast.value))
+            dim_coords["typeOfEnsembleForecast"] = ["typeOfEnsembleForecast"]
 
     if pdtn in {2, 3, 4, 12, 13, 14}:
         index, attrs = meta_check(index, attrs, "typeOfDerivedForecast")
@@ -1456,7 +1474,10 @@ def parse_grib_index(
         dim_coords["percentileValue"] = ["percentileValue"]
 
     if pdtn in {8, 15, 42, 46, 62, 67, 72, 78, 82, 1001, 1002, 1100, 1101}:
-        index, attrs = meta_check(index, attrs, "statisticalProcess")
+        if allow_variable_statistics:
+            index = index.assign(statisticalProcess=index.msg.apply(lambda msg: msg.statisticalProcess))
+        else:
+            index, attrs = meta_check(index, attrs, "statisticalProcess")
 
     # Logic for Trace Gas and Aerosol dimensions
     if pdtn in {40, 41, 42, 43, 76, 77, 78, 79}:
@@ -1619,6 +1640,8 @@ def build_da_without_coords(index: pd.DataFrame, cube: dict, filename: str, attr
 
     da.encoding["preferred_chunks"] = {"y": -1, "x": -1}
     msg1 = index.msg.iloc[0]
+    if any(not np.array_equal(message._coordlist, msg1._coordlist, equal_nan=True) for message in index.msg.iloc[1:]):
+        raise ValueError("Variable has differing optional product coordinates across records; filter to one coordinate list.")
 
     # plain language metadata is minimized
     # add grib section metadata
@@ -1627,9 +1650,18 @@ def build_da_without_coords(index: pd.DataFrame, cube: dict, filename: str, attr
     da.attrs["GRIB2IO_section2"] = msg1.section2 if msg1.section2 else []
     da.attrs["GRIB2IO_section3"] = msg1.section3
     da.attrs["GRIB2IO_section4"] = msg1.section4
+    if len(msg1._coordlist):
+        da.attrs["GRIB2IO_coordlist"] = msg1._coordlist.copy()
     da.attrs["GRIB2IO_section5"] = msg1.section5
     da.attrs["fullName"] = str(msg1.fullName)
     da.attrs["shortName"] = str(msg1.shortName)
+    if msg1._isChemistryVariable:
+        if msg1.chemShortName is not None:
+            da.attrs["chemShortName"] = msg1.chemShortName
+        if msg1.chemName is not None:
+            da.attrs["chemName"] = msg1.chemName
+    if "statisticalProcess" in index.columns:
+        da.attrs["statisticalProcess"] = msg1.statisticalProcess.definition
     da.attrs["units"] = str(msg1.units)
     da.attrs["originatingCenter"] = str(msg1.originatingCenter.definition)
     da.attrs["originatingSubCenter"] = str(msg1.originatingSubCenter.definition)
@@ -1762,6 +1794,9 @@ def make_variables(
     for key in index.index.unique():
         frame = index.loc[[key]]
         frame = frame.reset_index()
+        # A record coordinate must identify at most one message per variable.
+        if frame.duplicated(subset=ordered_meta).any():
+            raise ValueError(f"duplicate record coordinate tuple for variable {key!r}")
         # frame is a dataframe with all records for one variable
         c = dict()
         # for colname in frame.columns:
@@ -2390,6 +2425,23 @@ class Grib2ioDataArray:
             listeach = [{index: value} for value in sorted(values)]
             indexes.append(listeach)
 
+        def set_coordinate_if_changed(message, name, value):
+            current = getattr(message, name)
+            if isinstance(value, np.ndarray) and value.ndim == 0 and value.dtype == object:
+                value = value.item()
+            if isinstance(value, grib2io.templates.Grib2Metadata):
+                value = value.value
+            if isinstance(current, grib2io.templates.Grib2Metadata):
+                current = current.value
+            if isinstance(current, datetime.datetime):
+                unchanged = np.datetime64(current, "us") == np.datetime64(value, "us")
+            elif isinstance(current, datetime.timedelta):
+                unchanged = np.timedelta64(int(current.total_seconds() * 1_000_000), "us") == np.timedelta64(value, "us")
+            else:
+                unchanged = np.array_equal(current, value, equal_nan=True)
+            if not unchanged:
+                setattr(message, name, value)
+
         # If `dim_coords` is [], then the DataArray is a single grib2 message and
         # itertools.product(*dim_coords) will run once with `selectors = ()`.
         for selectors in itertools.product(*indexes):
@@ -2409,18 +2461,25 @@ class Grib2ioDataArray:
                 selected.attrs["GRIB2IO_section4"],
                 selected.attrs["GRIB2IO_section5"],
             )
+            if "GRIB2IO_coordlist" in selected.attrs:
+                newmsg._coordlist = np.asarray(selected.attrs["GRIB2IO_coordlist"], dtype=np.float32).copy()
             newmsg.data = np.array(selected.data)
+            if np.isnan(newmsg.data).any():
+                # A newly constructed message has no source bitmap. Preserve
+                # missing points explicitly instead of passing None as a packed
+                # missing-value substitute for data templates without one.
+                newmsg.bitMapFlag = grib2io.templates.Grib2Metadata(0, table="6.0")
 
             # For dimension coordinates, set the grib2 message metadata to the
             # dimension coordinate value.
             for index, value in filters.items():
                 if index not in loc_indexes:
-                    setattr(newmsg, index, value)
+                    set_coordinate_if_changed(newmsg, index, value)
 
             # For non-dimension coordinates, set the grib2 message metadata to
             # the DataArray coordinate value.
             for index in [i for i in coords_keys if i not in da.dims]:
-                setattr(newmsg, index, selected.coords[index].values)
+                set_coordinate_if_changed(newmsg, index, selected.coords[index].values)
 
             # Set section 5 attributes to the da.encoding dictionary.
             for key, value in selected.encoding.items():
@@ -2773,6 +2832,9 @@ def open_mfdataset(
     # Validate grid consistency across files using only the first message of each file
     grid_cols = ["ny", "nx"]
     first_msgs = pd.concat([idx.head(1) for idx in indices], ignore_index=True)
+    for column in grid_cols:
+        if column not in first_msgs:
+            first_msgs[column] = first_msgs.msg.apply(lambda message: getattr(message, column))
     unique_grids = first_msgs[grid_cols].drop_duplicates()
     if len(unique_grids) > 1:
         grid_list = unique_grids.to_dict("records")
@@ -2854,6 +2916,7 @@ def _open_dataset_from_index(
     data_model: typing.Optional[str] = None,
     drop_variables: typing.Optional[typing.List[str]] = None,
     chunks: typing.Optional[typing.Union[int, typing.Dict[typing.Any, typing.Any], typing.Literal["auto"]]] = None,
+    _split_groups: bool = True,
 ) -> xr.Dataset:
     """
     Create an xarray Dataset from a GRIB2 index DataFrame.
@@ -2883,12 +2946,72 @@ def _open_dataset_from_index(
     xarray.Dataset
         Dataset representing the GRIB2 messages.
     """
+    if isinstance(drop_variables, str):
+        drop_variables = [drop_variables]
+    filters = filters or {}
+    if _split_groups and len(file_index) > 1:
+        # Resolve filters before testing ambiguity so an explicit filter can
+        # narrow the selected messages before their public names are checked.
+        probe = file_index
+        for key, value in filters.items():
+            if key not in probe.columns:
+                probe = probe.assign(**{key: probe.msg.apply(lambda message: getattr(message, key))})
+            probe = filter_index(probe, key, value)
+        if not probe.empty:
+            probe = probe.assign(_public_name=probe.msg.apply(lambda message: message.shortName))
+            for alias, group in probe.groupby("_public_name", sort=False):
+                if len(group) < 2:
+                    continue
+                if drop_variables and alias in drop_variables:
+                    continue
+                messages = group.msg.tolist()
+                if not any(m._isAerosol or m._isChemical or (int(m.section0[2]) == 0 and m.parameterCategory in {13, 14, 20}) for m in messages):
+                    continue
+                identities = {m.variableIdentity.short_name for m in messages}
+                if len(identities) > 1:
+                    raise ValueError(f"Ambiguous chemistry shortName {alias!r}; exact identities: " + ", ".join(sorted(identities)))
+
+    if _split_groups and len(file_index) > 1:
+
+        def group_key(message):
+            return (
+                int(message.pdtn),
+                int(message.typeOfGeneratingProcess.value),
+                int(message.typeOfFirstFixedSurface.value),
+                int(message.typeOfSecondFixedSurface.value),
+                bool(message._isChemistryVariable),
+            )
+
+        groups = {}
+        for position, message in enumerate(file_index.msg):
+            groups.setdefault(group_key(message), []).append(position)
+        if len(groups) > 1:
+            datasets = [
+                _open_dataset_from_index(
+                    file_index.iloc[positions].copy(), filenames, filters, data_model, drop_variables, chunks, _split_groups=False
+                )
+                for positions in groups.values()
+            ]
+            return xr.merge(datasets, compat="no_conflicts", join="outer", combine_attrs="override")
+
     # parse grib2io _index to dataframe and acquire non-geo possible dims
     # (scalar coord when not dim due to squeeze) parse_grib_index applies
     # filters to index and expands metadata based on product definition
     # template number
-    file_index, dim_coords, attrs, coord_attrs = parse_grib_index(file_index, filters)
+    allow_variable_statistics = bool(len(file_index)) and all(message._isChemistryVariable for message in file_index.msg)
+    file_index, dim_coords, attrs, coord_attrs = parse_grib_index(file_index, filters, allow_variable_statistics=allow_variable_statistics)
 
+    if file_index.empty:
+        return xr.Dataset()
+    exact_identities = {}
+    for message in file_index.msg:
+        if message._isChemistryVariable:
+            exact_identities.setdefault(message.shortName, set()).add(message.variableIdentity.short_name)
+    ambiguous_names = {name: values for name, values in exact_identities.items() if len(values) > 1}
+    if ambiguous_names:
+        name = sorted(ambiguous_names)[0]
+        candidates = ", ".join(sorted(ambiguous_names[name]))
+        raise ValueError(f"Readable shortName {name!r} is ambiguous; exact identities: {candidates}")
     if drop_variables:
         file_index = file_index[~file_index["shortName"].isin(drop_variables)]
 

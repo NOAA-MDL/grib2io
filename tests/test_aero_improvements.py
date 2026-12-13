@@ -7,7 +7,7 @@ def test_constituent_type_descriptor():
     # PDTN 40
     section4 = np.zeros(20, dtype=np.int64)
     section4[1] = 40
-    section4[9 + 2] = 0  # Ozone
+    section4[2 + 2] = 0  # Ozone
 
     class MockMsg:
         def __init__(self):

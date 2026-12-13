@@ -56,6 +56,12 @@ _section_attrs = {
 
 _continuous_pdtns = [int(k) for k, v in tables.get_table("4.0").items() if "a point in time" in v]
 _timeinterval_pdtns = [int(k) for k, v in tables.get_table("4.0").items() if "continuous or non-continuous time interval" in v]
+# The bundled description for PDT 4.45 includes an interval cross-reference;
+# its WMO layout itself is the point-in-time ensemble aerosol template.
+if 45 in _timeinterval_pdtns:
+    _timeinterval_pdtns.remove(45)
+if 45 not in _continuous_pdtns:
+    _continuous_pdtns.append(45)
 
 
 def _calculate_scale_factor(value: float):
@@ -108,7 +114,14 @@ class Grib2Metadata:
         return f"{self.value} - {self.definition}"
 
     def __eq__(self, other):
-        return self.value == other or self.definition[0] == other
+        if isinstance(other, Grib2Metadata):
+            return self.value == other.value
+        if self.value == other:
+            return True
+        definition = self.definition
+        if isinstance(definition, (list, tuple)):
+            return bool(definition) and definition[0] == other
+        return definition is not None and definition == other
 
     def __gt__(self, other):
         return self.value > other
@@ -1334,7 +1347,7 @@ class ParameterUnits:
     """Native units as described by the GRIB2 Discipline, Parameter Category, and Parameter Number"""
 
     def __get__(self, obj, objtype=None):
-        return tables.get_varinfo_from_table(obj.section0[2], *obj.section4[2:4], isNDFD=obj._isNDFD)[1]
+        return obj._varinfo[1]
 
     def __set__(self, obj, value):
         raise RuntimeError(
@@ -1351,7 +1364,13 @@ class VarInfo:
     """
 
     def __get__(self, obj, objtype=None):
-        return tables.get_varinfo_from_table(obj.section0[2], *obj.section4[2:4], isNDFD=obj._isNDFD)
+        discipline, category, number = map(int, (obj.section0[2], obj.section4[2], obj.section4[3]))
+        if discipline == 0 and category in {13, 14, 20} and 192 <= number <= 254:
+            from .tables.parameter_registry import is_builtin_local_parameter
+
+            if not is_builtin_local_parameter(discipline, category, number, *map(int, obj.section1[:4])):
+                return [f"Unknown local parameter {discipline}/{category}/{number}", "unknown", f"param{discipline}_{category}_{number}"]
+        return tables.get_varinfo_from_table(discipline, category, number, isNDFD=obj._isNDFD)
 
     def __set__(self, obj, value):
         raise RuntimeError
@@ -1365,14 +1384,14 @@ class FullName:
 
         # Get aerosol type from table 4.233
         if not hasattr(obj, "typeOfAerosol"):
-            return tables.get_varinfo_from_table(obj.section0[2], *obj.section4[2:4], isNDFD=obj._isNDFD)[0]
+            return obj._varinfo[0]
         elif obj.typeOfAerosol is not None:
             aero_type = str(obj.typeOfAerosol.value)
             if aero_type in tables.table_4_233:
                 full_name.append(tables.table_4_233[aero_type][0])
 
             # Get base name from GRIB2 table
-            base_name = tables.get_varinfo_from_table(obj.section0[2], *obj.section4[2:4], isNDFD=obj._isNDFD)[0]
+            base_name = obj._varinfo[0]
             full_name.append(base_name)
 
             # Add optical properties with wavelengths if present
@@ -1425,20 +1444,57 @@ class ShortName:
     """Short name of the variable (i.e. the variable abbreviation)."""
 
     def __get__(self, obj, objtype=None):
-        if obj._isAerosol:
-            return tables._build_aerosol_shortname(obj)
-        elif obj._isChemical:
-            return tables._build_chemical_shortname(obj)
-        else:
-            return tables.get_varinfo_from_table(obj.section0[2], *obj.section4[2:4], isNDFD=obj._isNDFD)[2]
+        if obj._isChemistryVariable:
+            return obj.canonicalName
+        return obj._varinfo[2]
 
     def __set__(self, obj, value):
+        if isinstance(value, str):
+            from .tables.curated_product_names import curated_product_identity
+
+            identity = curated_product_identity(value)
+            if identity is not None:
+                from .chemistry_identity import apply_identity
+
+                apply_identity(obj, identity)
+                return
+        if isinstance(value, str) and value.startswith("chem1_"):
+            from .chemistry_identity import VariableIdentity, apply_identity
+
+            apply_identity(obj, VariableIdentity.from_short_name(value))
+            return
+        if isinstance(value, str):
+            from .chemistry_identity import apply_readable_canonical_name
+
+            if apply_readable_canonical_name(obj, value):
+                return
         metadata = tables.get_metadata_from_shortname(value)
+        if not metadata:
+            raise ValueError(f"shortName={value!r} is unknown; provide numeric metadata or a canonical identity.")
         if len(metadata) > 1:
             raise ValueError(
                 f"shortName={value} is ambiguous within the GRIB2 standard and you have to set instead with discipline, parameterCategory, and parameterNumber.\n{metadata}"
             )
-        for attr, val in metadata[0].items():
+        selected = metadata[0]
+        discipline = int(selected["discipline"])
+        category = int(selected["parameterCategory"])
+        number = int(selected["parameterNumber"])
+        if discipline == 0 and category in {13, 14, 20} and 192 <= number <= 254:
+            definition = tables.resolve_parameter(
+                discipline,
+                category,
+                number,
+                center=obj.section1[0],
+                subcenter=obj.section1[1],
+                master_version=obj.section1[2],
+                local_version=obj.section1[3],
+            )
+            if definition.status != "defined" or definition.abbreviation != value:
+                raise ValueError(
+                    f"shortName={value!r} requires a matching producer table context; "
+                    "set center, subcenter and table versions first, or use numeric metadata."
+                )
+        for attr, val in selected.items():
             if attr in ["fullName", "units"]:
                 continue
             setattr(obj, attr, val)
@@ -1447,7 +1503,7 @@ class ShortName:
 class TypeOfGeneratingProcess:
     """[Type of Generating Process](https://www.nco.ncep.noaa.gov/pmb/docs/grib2/grib2_doc/grib2_table4-3.shtml)"""
 
-    _key = defaultdict(lambda: 2, {48: 13})
+    _key = defaultdict(lambda: 2, {40: 3, 41: 3, 42: 3, 43: 3, 76: 4, 77: 4, 78: 4, 79: 4, 48: 13, 49: 13, 80: 14, 81: 14})
 
     def __get__(self, obj, objtype=None):
         return Grib2Metadata(obj.section4[self._key[obj.pdtn] + 2], table="4.3")
@@ -1459,7 +1515,7 @@ class TypeOfGeneratingProcess:
 class BackgroundGeneratingProcessIdentifier:
     """Background Generating Process Identifier"""
 
-    _key = defaultdict(lambda: 3, {48: 14})
+    _key = defaultdict(lambda: 3, {40: 4, 41: 4, 42: 4, 43: 4, 76: 5, 77: 5, 78: 5, 79: 5, 48: 14, 49: 14, 80: 15, 81: 15})
 
     def __get__(self, obj, objtype=None):
         return obj.section4[self._key[obj.pdtn] + 2]
@@ -1471,7 +1527,7 @@ class BackgroundGeneratingProcessIdentifier:
 class GeneratingProcess:
     """[Generating Process](https://www.nco.ncep.noaa.gov/pmb/docs/on388/tablea.html)"""
 
-    _key = defaultdict(lambda: 4, {48: 15})
+    _key = defaultdict(lambda: 4, {40: 5, 41: 5, 42: 5, 43: 5, 76: 6, 77: 6, 78: 6, 79: 6, 48: 15, 49: 15, 80: 16, 81: 16})
 
     def __get__(self, obj, objtype=None):
         return Grib2Metadata(obj.section4[self._key[obj.pdtn] + 2], table="generating_process")
@@ -1483,7 +1539,7 @@ class GeneratingProcess:
 class HoursAfterDataCutoff:
     """Hours of observational data cutoff after reference time."""
 
-    _key = defaultdict(lambda: 5, {48: 16})
+    _key = defaultdict(lambda: 5, {40: 6, 41: 6, 42: 6, 43: 6, 76: 7, 77: 7, 78: 7, 79: 7, 48: 16, 49: 16, 80: 17, 81: 17})
 
     def __get__(self, obj, objtype=None):
         return obj.section4[self._key[obj.pdtn] + 2]
@@ -1495,7 +1551,7 @@ class HoursAfterDataCutoff:
 class MinutesAfterDataCutoff:
     """Minutes of observational data cutoff after reference time."""
 
-    _key = defaultdict(lambda: 6, {48: 17})
+    _key = defaultdict(lambda: 6, {40: 7, 41: 7, 42: 7, 43: 7, 76: 8, 77: 8, 78: 8, 79: 8, 48: 17, 49: 17, 80: 18, 81: 18})
 
     def __get__(self, obj, objtype=None):
         return obj.section4[self._key[obj.pdtn] + 2]
@@ -1507,7 +1563,7 @@ class MinutesAfterDataCutoff:
 class UnitOfForecastTime:
     """[Units of Forecast Time](https://www.nco.ncep.noaa.gov/pmb/docs/grib2/grib2_doc/grib2_table4-4.shtml)"""
 
-    _key = defaultdict(lambda: 7, {48: 18})
+    _key = defaultdict(lambda: 7, {40: 8, 41: 8, 42: 8, 43: 8, 76: 9, 77: 9, 78: 9, 79: 9, 48: 18, 49: 18, 80: 19, 81: 19})
 
     def __get__(self, obj, objtype=None):
         return Grib2Metadata(obj.section4[self._key[obj.pdtn] + 2], table="4.4")
@@ -1519,7 +1575,7 @@ class UnitOfForecastTime:
 class ValueOfForecastTime:
     """Value of forecast time in units defined by `UnitofForecastTime`."""
 
-    _key = defaultdict(lambda: 8, {48: 19})
+    _key = defaultdict(lambda: 8, {40: 9, 41: 9, 42: 9, 43: 9, 76: 10, 77: 10, 78: 10, 79: 10, 48: 19, 49: 19, 80: 20, 81: 20})
 
     def __get__(self, obj, objtype=None):
         return obj.section4[self._key[obj.pdtn] + 2]
@@ -1540,6 +1596,10 @@ class LeadTime:
         if isinstance(value, np.timedelta64):
             # Allows setting from xarray
             value = datetime.timedelta(seconds=int(value / np.timedelta64(1, "s")))
+        unit = tables.get_value_from_table(obj.unitOfForecastTime.value, "scale_time_seconds")
+        forecast = value - obj.duration
+        if unit is None or forecast.total_seconds() % unit:
+            raise ValueError("Lead time cannot be represented in the forecast-time unit.")
         # First update validDate if necessary.
         # IMPORTANT: Update validDate components when message is time interval
         if obj.pdtn in _timeinterval_pdtns:
@@ -1551,8 +1611,7 @@ class LeadTime:
             obj.minuteOfEndOfTimePeriod = vd.minute
             obj.secondOfEndOfTimePeriod = vd.second
         # Update leadTime component in section4
-        value -= obj.duration
-        obj.section4[self._key[obj.pdtn] + 2] = int(value.total_seconds() / 3600)
+        obj.section4[self._key[obj.pdtn] + 2] = int(forecast.total_seconds() / unit)
 
 
 class FixedSfc1Info:
@@ -1561,9 +1620,9 @@ class FixedSfc1Info:
     _key = defaultdict(lambda: 9, {48: 20})
 
     def __get__(self, obj, objtype=None):
-        if obj.section4[self._key[obj.pdtn] + 2] == 255:
+        if obj.section4[TypeOfFirstFixedSurface._key[obj.pdtn] + 2] == 255:
             return [None, None]
-        return tables.get_value_from_table(obj.section4[self._key[obj.pdtn] + 2], "4.5")
+        return tables.get_value_from_table(obj.section4[TypeOfFirstFixedSurface._key[obj.pdtn] + 2], "4.5")
 
     def __set__(self, obj, value):
         raise NotImplementedError
@@ -1575,9 +1634,9 @@ class FixedSfc2Info:
     _key = defaultdict(lambda: 12, {48: 23})
 
     def __get__(self, obj, objtype=None):
-        if obj.section4[self._key[obj.pdtn] + 2] == 255:
+        if obj.section4[TypeOfSecondFixedSurface._key[obj.pdtn] + 2] == 255:
             return [None, None]
-        return tables.get_value_from_table(obj.section4[self._key[obj.pdtn] + 2], "4.5")
+        return tables.get_value_from_table(obj.section4[TypeOfSecondFixedSurface._key[obj.pdtn] + 2], "4.5")
 
     def __set__(self, obj, value):
         raise NotImplementedError
@@ -1603,12 +1662,12 @@ class TypeOfFirstFixedSurface:
             58: 10,
             67: 10,
             68: 10,
-            76: 10,
-            77: 10,
-            78: 10,
-            79: 10,
-            80: 20,
-            81: 20,
+            76: 11,
+            77: 11,
+            78: 11,
+            79: 11,
+            80: 21,
+            81: 21,
             82: 20,
             83: 20,
             84: 20,
@@ -1643,12 +1702,12 @@ class ScaleFactorOfFirstFixedSurface:
             58: 11,
             67: 11,
             68: 11,
-            76: 11,
-            77: 11,
-            78: 11,
-            79: 11,
-            80: 21,
-            81: 21,
+            76: 12,
+            77: 12,
+            78: 12,
+            79: 12,
+            80: 22,
+            81: 22,
             82: 21,
             83: 21,
             84: 21,
@@ -1683,12 +1742,12 @@ class ScaledValueOfFirstFixedSurface:
             58: 12,
             67: 12,
             68: 12,
-            76: 12,
-            77: 12,
-            78: 12,
-            79: 12,
-            80: 22,
-            81: 22,
+            76: 13,
+            77: 13,
+            78: 13,
+            79: 13,
+            80: 23,
+            81: 23,
             82: 22,
             83: 22,
             84: 22,
@@ -1750,12 +1809,12 @@ class TypeOfSecondFixedSurface:
             58: 13,
             67: 13,
             68: 13,
-            76: 13,
-            77: 13,
-            78: 13,
-            79: 13,
-            80: 23,
-            81: 23,
+            76: 14,
+            77: 14,
+            78: 14,
+            79: 14,
+            80: 24,
+            81: 24,
             82: 23,
             83: 23,
             84: 23,
@@ -1790,12 +1849,12 @@ class ScaleFactorOfSecondFixedSurface:
             58: 14,
             67: 14,
             68: 14,
-            76: 14,
-            77: 14,
-            78: 14,
-            79: 14,
-            80: 24,
-            81: 24,
+            76: 15,
+            77: 15,
+            78: 15,
+            79: 15,
+            80: 25,
+            81: 25,
             82: 24,
             83: 24,
             84: 24,
@@ -1830,12 +1889,12 @@ class ScaledValueOfSecondFixedSurface:
             58: 15,
             67: 15,
             68: 15,
-            76: 15,
-            77: 15,
-            78: 15,
-            79: 15,
-            80: 25,
-            81: 25,
+            76: 16,
+            77: 16,
+            78: 16,
+            79: 16,
+            80: 26,
+            81: 26,
             82: 25,
             83: 25,
             84: 25,
@@ -1894,14 +1953,16 @@ class TypeOfEnsembleForecast:
         1: 15,
         11: 15,
         41: 16,
-        43: 19,
+        43: 16,
         45: 16,
         47: 16,
         49: 26,
-        81: 26,
+        81: 27,
         83: 26,
         84: 26,
         85: 26,
+        77: 17,
+        79: 17,
     }
 
     def __get__(self, obj, objtype=None):
@@ -1920,14 +1981,16 @@ class PerturbationNumber:
         1: 16,
         11: 16,
         41: 17,
-        43: 20,
+        43: 17,
         45: 17,
         47: 17,
         49: 27,
-        81: 27,
+        81: 28,
         83: 27,
         84: 27,
         85: 27,
+        77: 18,
+        79: 18,
     }
 
     def __get__(self, obj, objtype=None):
@@ -1948,14 +2011,16 @@ class NumberOfEnsembleForecasts:
         11: 17,
         12: 16,
         41: 18,
-        43: 21,
+        43: 18,
         45: 18,
         47: 18,
         49: 28,
-        81: 28,
+        81: 29,
         83: 28,
         84: 28,
         85: 28,
+        77: 19,
+        79: 19,
     }
 
     def __get__(self, obj, objtype=None):
@@ -2140,7 +2205,7 @@ class PercentileValue:
 class YearOfEndOfTimePeriod:
     """Year of End of Forecast Time Period"""
 
-    _key = {8: 15, 9: 22, 10: 16, 11: 18, 12: 17, 42: 16, 43: 22, 46: 16, 82: 26}
+    _key = {8: 15, 9: 22, 10: 16, 11: 18, 12: 17, 42: 16, 43: 19, 46: 16, 82: 26, 78: 17, 79: 20}
 
     def __get__(self, obj, objtype=None):
         pdtn = obj.section4[1]
@@ -2154,7 +2219,7 @@ class YearOfEndOfTimePeriod:
 class MonthOfEndOfTimePeriod:
     """Month Year of End of Forecast Time Period"""
 
-    _key = {8: 16, 9: 23, 10: 17, 11: 19, 12: 18, 42: 17, 43: 23, 46: 17, 82: 27}
+    _key = {8: 16, 9: 23, 10: 17, 11: 19, 12: 18, 42: 17, 43: 20, 46: 17, 82: 27, 78: 18, 79: 21}
 
     def __get__(self, obj, objtype=None):
         pdtn = obj.section4[1]
@@ -2168,7 +2233,7 @@ class MonthOfEndOfTimePeriod:
 class DayOfEndOfTimePeriod:
     """Day Year of End of Forecast Time Period"""
 
-    _key = {8: 17, 9: 24, 10: 18, 11: 20, 12: 19, 42: 18, 43: 24, 46: 18, 82: 28}
+    _key = {8: 17, 9: 24, 10: 18, 11: 20, 12: 19, 42: 18, 43: 21, 46: 18, 82: 28, 78: 19, 79: 22}
 
     def __get__(self, obj, objtype=None):
         pdtn = obj.section4[1]
@@ -2182,7 +2247,7 @@ class DayOfEndOfTimePeriod:
 class HourOfEndOfTimePeriod:
     """Hour Year of End of Forecast Time Period"""
 
-    _key = {8: 18, 9: 25, 10: 19, 11: 21, 12: 20, 42: 19, 43: 25, 46: 19, 82: 29}
+    _key = {8: 18, 9: 25, 10: 19, 11: 21, 12: 20, 42: 19, 43: 22, 46: 19, 82: 29, 78: 20, 79: 23}
 
     def __get__(self, obj, objtype=None):
         pdtn = obj.section4[1]
@@ -2196,7 +2261,7 @@ class HourOfEndOfTimePeriod:
 class MinuteOfEndOfTimePeriod:
     """Minute Year of End of Forecast Time Period"""
 
-    _key = {8: 19, 9: 26, 10: 20, 11: 22, 12: 21, 42: 20, 43: 26, 46: 20, 82: 30}
+    _key = {8: 19, 9: 26, 10: 20, 11: 22, 12: 21, 42: 20, 43: 23, 46: 20, 82: 30, 78: 21, 79: 24}
 
     def __get__(self, obj, objtype=None):
         pdtn = obj.section4[1]
@@ -2210,7 +2275,7 @@ class MinuteOfEndOfTimePeriod:
 class SecondOfEndOfTimePeriod:
     """Second Year of End of Forecast Time Period"""
 
-    _key = {8: 20, 9: 27, 10: 21, 11: 23, 12: 22, 42: 21, 43: 27, 46: 21, 82: 31}
+    _key = {8: 20, 9: 27, 10: 21, 11: 23, 12: 22, 42: 21, 43: 24, 46: 21, 82: 31, 78: 22, 79: 25}
 
     def __get__(self, obj, objtype=None):
         pdtn = obj.section4[1]
@@ -2236,7 +2301,11 @@ class Duration:
             if isinstance(value, np.timedelta64):
                 # Allows setting from xarray
                 value = datetime.timedelta(seconds=int(value / np.timedelta64(1, "s")))
-            obj.section4[_key[obj.pdtn] + 2] = int(value.total_seconds() / 3600)
+            unit = tables.get_value_from_table(obj.unitOfTimeRangeOfStatisticalProcess.value, "scale_time_seconds")
+            forecast_unit = tables.get_value_from_table(obj.unitOfForecastTime.value, "scale_time_seconds")
+            if unit is None or forecast_unit is None or value.total_seconds() % unit or (lt_orig - value).total_seconds() % forecast_unit:
+                raise ValueError("Duration cannot be represented in the encoded time units.")
+            obj.section4[_key[obj.pdtn] + 2] = int(value.total_seconds() / unit)
             obj.leadTime = lt_orig
             # IMPORTANT: Update validDate components when message is time interval
             # if obj.pdtn in _timeinterval_pdtns:
@@ -2259,6 +2328,10 @@ class ValidDate:
         10: slice(16, 22),
         11: slice(18, 24),
         12: slice(17, 23),
+        42: slice(16, 22),
+        43: slice(19, 25),
+        78: slice(17, 23),
+        79: slice(20, 26),
     }
 
     def __get__(self, obj, objtype=None):
@@ -2276,7 +2349,7 @@ class ValidDate:
 class NumberOfTimeRanges:
     """Number of time ranges specifications describing the time intervals used to calculate the statistically-processed field"""
 
-    _key = {8: 21, 9: 28, 10: 22, 11: 24, 12: 23, 42: 22, 43: 28, 46: 27}
+    _key = {8: 21, 9: 28, 10: 22, 11: 24, 12: 23, 42: 22, 43: 25, 46: 27, 78: 23, 79: 26}
 
     def __get__(self, obj, objtype=None):
         pdtn = obj.section4[1]
@@ -2290,7 +2363,7 @@ class NumberOfTimeRanges:
 class NumberOfMissingValues:
     """Total number of data values missing in statistical process"""
 
-    _key = {8: 22, 9: 29, 10: 23, 11: 25, 12: 24, 42: 23, 43: 29, 46: 28}
+    _key = {8: 22, 9: 29, 10: 23, 11: 25, 12: 24, 42: 23, 43: 26, 46: 28, 78: 24, 79: 27}
 
     def __get__(self, obj, objtype=None):
         pdtn = obj.section4[1]
@@ -2312,7 +2385,7 @@ class StatisticalProcess:
         12: 25,
         15: 15,
         42: 24,
-        43: 30,
+        43: 27,
         46: 30,
         47: 30,
         49: 30,
@@ -2322,6 +2395,8 @@ class StatisticalProcess:
         83: 30,
         84: 30,
         85: 30,
+        78: 25,
+        79: 28,
     }
 
     def __get__(self, obj, objtype=None):
@@ -2344,7 +2419,7 @@ class TypeOfTimeIncrementOfStatisticalProcess:
         11: 27,
         12: 26,
         42: 25,
-        43: 31,
+        43: 28,
         46: 31,
         47: 31,
         49: 31,
@@ -2354,6 +2429,8 @@ class TypeOfTimeIncrementOfStatisticalProcess:
         83: 31,
         84: 31,
         85: 31,
+        78: 26,
+        79: 29,
     }
 
     def __get__(self, obj, objtype=None):
@@ -2376,7 +2453,7 @@ class UnitOfTimeRangeOfStatisticalProcess:
         11: 28,
         12: 27,
         42: 26,
-        43: 32,
+        43: 29,
         46: 32,
         47: 32,
         49: 32,
@@ -2386,6 +2463,8 @@ class UnitOfTimeRangeOfStatisticalProcess:
         83: 32,
         84: 32,
         85: 32,
+        78: 27,
+        79: 30,
     }
 
     def __get__(self, obj, objtype=None):
@@ -2408,7 +2487,7 @@ class TimeRangeOfStatisticalProcess:
         11: 29,
         12: 28,
         42: 27,
-        43: 33,
+        43: 30,
         46: 33,
         47: 33,
         49: 33,
@@ -2418,6 +2497,8 @@ class TimeRangeOfStatisticalProcess:
         83: 33,
         84: 33,
         85: 33,
+        78: 28,
+        79: 31,
     }
 
     def __get__(self, obj, objtype=None):
@@ -2440,7 +2521,7 @@ class UnitOfTimeRangeOfSuccessiveFields:
         11: 30,
         12: 29,
         42: 28,
-        43: 34,
+        43: 31,
         46: 34,
         47: 34,
         49: 34,
@@ -2450,6 +2531,8 @@ class UnitOfTimeRangeOfSuccessiveFields:
         83: 34,
         84: 34,
         85: 34,
+        78: 29,
+        79: 32,
     }
 
     def __get__(self, obj, objtype=None):
@@ -2472,7 +2555,7 @@ class TimeIncrementOfSuccessiveFields:
         11: 31,
         12: 30,
         42: 29,
-        43: 35,
+        43: 32,
         46: 67,
         47: 67,
         49: 67,
@@ -2482,6 +2565,8 @@ class TimeIncrementOfSuccessiveFields:
         83: 35,
         84: 35,
         85: 35,
+        78: 30,
+        79: 33,
     }
 
     def __get__(self, obj, objtype=None):
@@ -2651,8 +2736,8 @@ class TypeOfIntervalForAerosolSize:
         48: 3,
         49: 3,
         50: 6,
-        80: 3,
-        81: 3,
+        80: 4,
+        81: 4,
         82: 3,
         83: 3,
         84: 3,
@@ -2677,8 +2762,8 @@ class ScaleFactorOfFirstSize:
         48: 4,
         49: 4,
         50: 7,
-        80: 4,
-        81: 4,
+        80: 5,
+        81: 5,
         82: 4,
         83: 4,
         84: 4,
@@ -2703,8 +2788,8 @@ class ScaledValueOfFirstSize:
         48: 5,
         49: 5,
         50: 8,
-        80: 5,
-        81: 5,
+        80: 6,
+        81: 6,
         82: 5,
         83: 5,
         84: 5,
@@ -2743,8 +2828,8 @@ class ScaleFactorOfSecondSize:
         48: 6,
         49: 6,
         50: 9,
-        80: 6,
-        81: 6,
+        80: 7,
+        81: 7,
         82: 6,
         83: 6,
         84: 6,
@@ -2769,8 +2854,8 @@ class ScaledValueOfSecondSize:
         48: 7,
         49: 7,
         50: 10,
-        80: 7,
-        81: 7,
+        80: 8,
+        81: 8,
         82: 7,
         83: 7,
         84: 7,
@@ -2801,7 +2886,7 @@ class SecondSizeOfAerosol:
 class TypeOfIntervalForAerosolWavelength:
     """[Type of Interval for Aerosol Wavelength](https://www.nco.ncep.noaa.gov/pmb/docs/grib2/grib2_doc/grib2_table4-91.shtml)"""
 
-    _key = {48: 8}
+    _key = {48: 8, 49: 8, 80: 9, 81: 9}
 
     def __get__(self, obj, objtype=None):
         return Grib2Metadata(obj.section4[self._key[obj.pdtn] + 2], table="4.91")
@@ -2813,7 +2898,7 @@ class TypeOfIntervalForAerosolWavelength:
 class ScaleFactorOfFirstWavelength:
     """Scale Factor of First Wavelength"""
 
-    _key = {48: 9}
+    _key = {48: 9, 49: 9, 80: 10, 81: 10}
 
     def __get__(self, obj, objtype=None):
         return obj.section4[self._key[obj.pdtn] + 2]
@@ -2825,7 +2910,7 @@ class ScaleFactorOfFirstWavelength:
 class ScaledValueOfFirstWavelength:
     """Scaled Value of First Wavelength"""
 
-    _key = {48: 10}
+    _key = {48: 10, 49: 10, 80: 11, 81: 11}
 
     def __get__(self, obj, objtype=None):
         return obj.section4[self._key[obj.pdtn] + 2]
@@ -2851,7 +2936,7 @@ class FirstWavelength:
 class ScaleFactorOfSecondWavelength:
     """Scale Factor of Second Wavelength"""
 
-    _key = {48: 11}
+    _key = {48: 11, 49: 11, 80: 12, 81: 12}
 
     def __get__(self, obj, objtype=None):
         return obj.section4[self._key[obj.pdtn] + 2]
@@ -2863,7 +2948,7 @@ class ScaleFactorOfSecondWavelength:
 class ScaledValueOfSecondWavelength:
     """Scaled Value of Second Wavelength"""
 
-    _key = {48: 12}
+    _key = {48: 12, 49: 12, 80: 13, 81: 13}
 
     def __get__(self, obj, objtype=None):
         return obj.section4[self._key[obj.pdtn] + 2]
@@ -2889,7 +2974,7 @@ class SecondWavelength:
 class SourceSinkIndicator:
     """[Source/Sink Indicator](https://www.nco.ncep.noaa.gov/pmb/docs/grib2/grib2_doc/grib2_table4-238.shtml)"""
 
-    _key = {76: 10, 77: 10, 78: 10, 79: 10, 80: 3, 81: 3, 82: 3, 83: 3, 84: 3, 85: 3}
+    _key = {76: 3, 77: 3, 78: 3, 79: 3, 80: 3, 81: 3, 82: 3, 83: 3, 84: 3, 85: 3}
 
     def __get__(self, obj, objtype=None):
         return Grib2Metadata(obj.section4[self._key[obj.pdtn] + 2], table="4.238")
@@ -2901,13 +2986,55 @@ class SourceSinkIndicator:
 class ConstituentType:
     """[Constituent Type](https://www.nco.ncep.noaa.gov/pmb/docs/grib2/grib2_doc/grib2_table4-230.shtml)"""
 
-    _key = defaultdict(lambda: 9)
+    _key = defaultdict(lambda: 2)
 
     def __get__(self, obj, objtype=None):
         return Grib2Metadata(obj.section4[self._key[obj.pdtn] + 2], table="4.230")
 
     def __set__(self, obj, value):
         obj.section4[self._key[obj.pdtn] + 2] = value
+
+
+# Entry offsets for aerosol templates follow the WMO template definitions.
+# PDTs 47 and 83 place the generating process before the aerosol type.
+TypeOfAerosol._key.update({44: 2, 45: 2, 46: 2, 47: 3, 50: 2, 82: 2, 83: 3, 84: 2, 85: 2})
+TypeOfIntervalForAerosolSize._key.update({44: 3, 45: 3, 46: 3, 47: 4, 50: 3, 82: 4, 83: 5, 84: 4, 85: 3})
+ScaleFactorOfFirstSize._key.update({44: 4, 45: 4, 46: 4, 47: 5, 50: 4, 82: 5, 83: 6, 84: 5, 85: 4})
+ScaledValueOfFirstSize._key.update({44: 5, 45: 5, 46: 5, 47: 6, 50: 5, 82: 6, 83: 7, 84: 6, 85: 5})
+ScaleFactorOfSecondSize._key.update({44: 6, 45: 6, 46: 6, 47: 7, 50: 6, 82: 7, 83: 8, 84: 7, 85: 6})
+ScaledValueOfSecondSize._key.update({44: 7, 45: 7, 46: 7, 47: 8, 50: 7, 82: 8, 83: 9, 84: 8, 85: 7})
+TypeOfGeneratingProcess._key.update({44: 8, 45: 8, 46: 8, 47: 2, 50: 8, 82: 9, 83: 2, 84: 9, 85: 8})
+TypeOfFirstFixedSurface._key.update({44: 15, 45: 15, 46: 15, 47: 15, 50: 15, 82: 16, 83: 16, 84: 16, 85: 15})
+SourceSinkIndicator._key.update({82: 3, 83: 4, 84: 3})
+YearOfEndOfTimePeriod._key.update({46: 21, 47: 24, 82: 22, 83: 25, 84: 25, 85: 24})
+MonthOfEndOfTimePeriod._key.update({46: 22, 47: 25, 82: 23, 83: 26, 84: 26, 85: 25})
+DayOfEndOfTimePeriod._key.update({46: 23, 47: 26, 82: 24, 83: 27, 84: 27, 85: 26})
+HourOfEndOfTimePeriod._key.update({46: 24, 47: 27, 82: 25, 83: 28, 84: 28, 85: 27})
+MinuteOfEndOfTimePeriod._key.update({46: 25, 47: 28, 82: 26, 83: 29, 84: 29, 85: 28})
+SecondOfEndOfTimePeriod._key.update({46: 26, 47: 29, 82: 27, 83: 30, 84: 30, 85: 29})
+NumberOfTimeRanges._key.update({46: 27, 47: 30, 82: 28, 83: 31, 84: 31, 85: 30})
+NumberOfMissingValues._key.update({46: 28, 47: 31, 82: 29, 83: 32, 84: 32, 85: 31})
+StatisticalProcess._key.update({46: 29, 47: 32, 82: 30, 83: 33, 84: 33, 85: 32})
+TypeOfTimeIncrementOfStatisticalProcess._key.update({46: 30, 47: 33, 82: 31, 83: 34, 84: 34, 85: 33})
+UnitOfTimeRangeOfStatisticalProcess._key.update({46: 31, 47: 34, 82: 32, 83: 35, 84: 35, 85: 34})
+TimeRangeOfStatisticalProcess._key.update({46: 32, 47: 35, 82: 33, 83: 36, 84: 36, 85: 35})
+UnitOfTimeRangeOfSuccessiveFields._key.update({46: 33, 47: 36, 82: 34, 83: 37, 84: 37, 85: 36})
+TimeIncrementOfSuccessiveFields._key.update({46: 34, 47: 37, 82: 35, 83: 38, 84: 38, 85: 37})
+ValidDate._key.update({46: slice(21, 27), 47: slice(24, 30), 82: slice(22, 28), 83: slice(25, 31), 84: slice(25, 31), 85: slice(24, 30)})
+BackgroundGeneratingProcessIdentifier._key.update({44: 9, 45: 9, 46: 9, 47: 9, 50: 9, 82: 10, 83: 10, 84: 10, 85: 9})
+GeneratingProcess._key.update({44: 10, 45: 10, 46: 10, 47: 10, 50: 10, 82: 11, 83: 11, 84: 11, 85: 10})
+HoursAfterDataCutoff._key.update({44: 11, 45: 11, 46: 11, 47: 11, 50: 11, 82: 12, 83: 12, 84: 12, 85: 11})
+MinutesAfterDataCutoff._key.update({44: 12, 45: 12, 46: 12, 47: 12, 50: 12, 82: 13, 83: 13, 84: 13, 85: 12})
+UnitOfForecastTime._key.update({44: 13, 45: 13, 46: 13, 47: 13, 50: 13, 82: 14, 83: 14, 84: 14, 85: 13})
+ValueOfForecastTime._key.update({44: 14, 45: 14, 46: 14, 47: 14, 50: 14, 82: 15, 83: 15, 84: 15, 85: 14})
+ScaleFactorOfFirstFixedSurface._key.update({44: 16, 45: 16, 46: 16, 47: 16, 50: 16, 82: 17, 83: 17, 84: 17, 85: 16})
+ScaledValueOfFirstFixedSurface._key.update({44: 17, 45: 17, 46: 17, 47: 17, 50: 17, 82: 18, 83: 18, 84: 18, 85: 17})
+TypeOfSecondFixedSurface._key.update({44: 18, 45: 18, 46: 18, 47: 18, 50: 18, 82: 19, 83: 19, 84: 19, 85: 18})
+ScaleFactorOfSecondFixedSurface._key.update({44: 19, 45: 19, 46: 19, 47: 19, 50: 19, 82: 20, 83: 20, 84: 20, 85: 19})
+ScaledValueOfSecondFixedSurface._key.update({44: 20, 45: 20, 46: 20, 47: 20, 50: 20, 82: 21, 83: 21, 84: 21, 85: 20})
+TypeOfEnsembleForecast._key.update({45: 21, 47: 21, 83: 22, 84: 22, 85: 21})
+PerturbationNumber._key.update({45: 22, 47: 22, 83: 23, 84: 23, 85: 22})
+NumberOfEnsembleForecasts._key.update({45: 23, 47: 23, 83: 24, 84: 24, 85: 23})
 
 
 """
@@ -3382,7 +3509,7 @@ class ProductDefinitionTemplate32(ProductDefinitionTemplateBase):
 class ProductDefinitionTemplate44(ProductDefinitionTemplateBase, ProductDefinitionTemplateSurface):
     """[Product Definition Template 4.44](https://www.nco.ncep.noaa.gov/pmb/docs/grib2/grib2_doc/grib2_temp4-44.shtml)"""
 
-    _len = 25
+    _len = 21
     _num = 44
     # Aerosol parameters
     typeOfAerosol: Grib2Metadata = field(init=False, repr=False, default=TypeOfAerosol())
@@ -3403,7 +3530,7 @@ class ProductDefinitionTemplate44(ProductDefinitionTemplateBase, ProductDefiniti
 class ProductDefinitionTemplate45(ProductDefinitionTemplateBase, ProductDefinitionTemplateSurface):
     """[Product Definition Template 4.45](https://www.nco.ncep.noaa.gov/pmb/docs/grib2/grib2_doc/grib2_temp4-45.shtml)"""
 
-    _len = 28
+    _len = 24
     _num = 45
     # Aerosol parameters
     typeOfAerosol: Grib2Metadata = field(init=False, repr=False, default=TypeOfAerosol())
@@ -3429,7 +3556,7 @@ class ProductDefinitionTemplate45(ProductDefinitionTemplateBase, ProductDefiniti
 class ProductDefinitionTemplate50(ProductDefinitionTemplateBase, ProductDefinitionTemplateSurface):
     """[Product Definition Template 4.50](https://www.nco.ncep.noaa.gov/pmb/docs/grib2/grib2_doc/grib2_temp4-50.shtml)"""
 
-    _len = 25
+    _len = 21
     _num = 50
     # Aerosol parameters
     typeOfAerosol: Grib2Metadata = field(init=False, repr=False, default=TypeOfAerosol())
@@ -3450,7 +3577,7 @@ class ProductDefinitionTemplate50(ProductDefinitionTemplateBase, ProductDefiniti
 class ProductDefinitionTemplate46(ProductDefinitionTemplateBase, ProductDefinitionTemplateSurface):
     """[Product Definition Template 4.46](https://www.nco.ncep.noaa.gov/pmb/docs/grib2/grib2_doc/grib2_temp4-46.shtml)"""
 
-    _len = 38  # Total number of octets
+    _len = 35  # Total number of octets
     _num = 46
 
     # Aerosol-specific parameters
@@ -3474,8 +3601,7 @@ class ProductDefinitionTemplate46(ProductDefinitionTemplateBase, ProductDefiniti
     numberOfMissingValues: int = field(init=False, repr=False, default=NumberOfMissingValues())
 
     # Statistical processing parameters
-    typeOfStatisticalProcessing: Grib2Metadata = field(init=False, repr=False, default=TypeOfStatisticalProcessing())
-    numberOfDataPointsForSpatialProcessing: int = field(init=False, repr=False, default=NumberOfDataPointsForSpatialProcessing())
+    statisticalProcess: Grib2Metadata = field(init=False, repr=False, default=StatisticalProcess())
     typeOfTimeIncrementOfStatisticalProcess: Grib2Metadata = field(init=False, repr=False, default=TypeOfTimeIncrementOfStatisticalProcess())
     unitOfTimeRangeOfStatisticalProcess: Grib2Metadata = field(init=False, repr=False, default=UnitOfTimeRangeOfStatisticalProcess())
     timeRangeOfStatisticalProcess: int = field(init=False, repr=False, default=TimeRangeOfStatisticalProcess())
@@ -3491,7 +3617,7 @@ class ProductDefinitionTemplate46(ProductDefinitionTemplateBase, ProductDefiniti
 class ProductDefinitionTemplate47(ProductDefinitionTemplateBase, ProductDefinitionTemplateSurface):
     """[Product Definition Template 4.47](https://www.nco.ncep.noaa.gov/pmb/docs/grib2/grib2_doc/grib2_temp4-47.shtml)"""
 
-    _len = 41  # Total number of octets for base template
+    _len = 38  # Total number of octets for base template
     _num = 47
 
     # Aerosol parameters
@@ -3520,8 +3646,7 @@ class ProductDefinitionTemplate47(ProductDefinitionTemplateBase, ProductDefiniti
     numberOfMissingValues: int = field(init=False, repr=False, default=NumberOfMissingValues())
 
     # Statistical processing parameters
-    typeOfStatisticalProcessing: Grib2Metadata = field(init=False, repr=False, default=TypeOfStatisticalProcessing())
-    numberOfDataPointsForSpatialProcessing: int = field(init=False, repr=False, default=NumberOfDataPointsForSpatialProcessing())
+    statisticalProcess: Grib2Metadata = field(init=False, repr=False, default=StatisticalProcess())
     typeOfTimeIncrementOfStatisticalProcess: Grib2Metadata = field(init=False, repr=False, default=TypeOfTimeIncrementOfStatisticalProcess())
     unitOfTimeRangeOfStatisticalProcess: Grib2Metadata = field(init=False, repr=False, default=UnitOfTimeRangeOfStatisticalProcess())
     timeRangeOfStatisticalProcess: int = field(init=False, repr=False, default=TimeRangeOfStatisticalProcess())
@@ -3567,7 +3692,7 @@ class ProductDefinitionTemplate48(ProductDefinitionTemplateBase, ProductDefiniti
 class ProductDefinitionTemplate49(ProductDefinitionTemplateBase, ProductDefinitionTemplateSurface):
     """[Product Definition Template 4.49](https://www.nco.ncep.noaa.gov/pmb/docs/grib2/grib2_doc/grib2_temp4-49.shtml)"""
 
-    _len = 28
+    _len = 29
     _num = 49
 
     # Aerosol parameters
@@ -3599,7 +3724,7 @@ class ProductDefinitionTemplate49(ProductDefinitionTemplateBase, ProductDefiniti
 class ProductDefinitionTemplate80(ProductDefinitionTemplateBase, ProductDefinitionTemplateSurface):
     """[Product Definition Template 4.80](https://www.nco.ncep.noaa.gov/pmb/docs/grib2/grib2_doc/grib2_temp4-80.shtml)"""
 
-    _len = 26
+    _len = 27
     _num = 80
 
     # Aerosol parameters
@@ -3627,7 +3752,7 @@ class ProductDefinitionTemplate80(ProductDefinitionTemplateBase, ProductDefiniti
 class ProductDefinitionTemplate81(ProductDefinitionTemplateBase, ProductDefinitionTemplateSurface):
     """[Product Definition Template 4.81](https://www.nco.ncep.noaa.gov/pmb/docs/grib2/grib2_doc/grib2_temp4-81.shtml)"""
 
-    _len = 31
+    _len = 30
     _num = 81
 
     # Aerosol parameters
@@ -3660,7 +3785,7 @@ class ProductDefinitionTemplate81(ProductDefinitionTemplateBase, ProductDefiniti
 class ProductDefinitionTemplate82(ProductDefinitionTemplateBase, ProductDefinitionTemplateSurface):
     """[Product Definition Template 4.82](https://www.nco.ncep.noaa.gov/pmb/docs/grib2/grib2_doc/grib2_temp4-82.shtml)"""
 
-    _len = 41
+    _len = 36
     _num = 82
 
     # Aerosol parameters
@@ -3673,15 +3798,6 @@ class ProductDefinitionTemplate82(ProductDefinitionTemplateBase, ProductDefiniti
     scaleFactorOfSecondSize: int = field(init=False, repr=False, default=ScaleFactorOfSecondSize())
     scaledValueOfSecondSize: int = field(init=False, repr=False, default=ScaledValueOfSecondSize())
     secondSizeOfAerosol: float = field(init=False, repr=False, default=SecondSizeOfAerosol())
-
-    # Wavelength parameters
-    typeOfIntervalForAerosolWavelength: Grib2Metadata = field(init=False, repr=False, default=TypeOfIntervalForAerosolWavelength())
-    scaleFactorOfFirstWavelength: int = field(init=False, repr=False, default=ScaleFactorOfFirstWavelength())
-    scaledValueOfFirstWavelength: int = field(init=False, repr=False, default=ScaledValueOfFirstWavelength())
-    firstWavelength: float = field(init=False, repr=False, default=FirstWavelength())
-    scaleFactorOfSecondWavelength: int = field(init=False, repr=False, default=ScaleFactorOfSecondWavelength())
-    scaledValueOfSecondWavelength: int = field(init=False, repr=False, default=ScaledValueOfSecondWavelength())
-    secondWavelength: float = field(init=False, repr=False, default=SecondWavelength())
 
     # Time interval parameters
     yearOfEndOfTimePeriod: int = field(init=False, repr=False, default=YearOfEndOfTimePeriod())
@@ -3708,7 +3824,7 @@ class ProductDefinitionTemplate82(ProductDefinitionTemplateBase, ProductDefiniti
 class ProductDefinitionTemplate83(ProductDefinitionTemplateBase, ProductDefinitionTemplateSurface):
     """[Product Definition Template 4.83](https://www.nco.ncep.noaa.gov/pmb/docs/grib2/grib2_doc/grib2_temp4-83.shtml)"""
 
-    _len = 44
+    _len = 40
     _num = 83
 
     # Aerosol parameters
@@ -3721,15 +3837,6 @@ class ProductDefinitionTemplate83(ProductDefinitionTemplateBase, ProductDefiniti
     scaleFactorOfSecondSize: int = field(init=False, repr=False, default=ScaleFactorOfSecondSize())
     scaledValueOfSecondSize: int = field(init=False, repr=False, default=ScaledValueOfSecondSize())
     secondSizeOfAerosol: float = field(init=False, repr=False, default=SecondSizeOfAerosol())
-
-    # Wavelength parameters
-    typeOfIntervalForAerosolWavelength: Grib2Metadata = field(init=False, repr=False, default=TypeOfIntervalForAerosolWavelength())
-    scaleFactorOfFirstWavelength: int = field(init=False, repr=False, default=ScaleFactorOfFirstWavelength())
-    scaledValueOfFirstWavelength: int = field(init=False, repr=False, default=ScaledValueOfFirstWavelength())
-    firstWavelength: float = field(init=False, repr=False, default=FirstWavelength())
-    scaleFactorOfSecondWavelength: int = field(init=False, repr=False, default=ScaleFactorOfSecondWavelength())
-    scaledValueOfSecondWavelength: int = field(init=False, repr=False, default=ScaledValueOfSecondWavelength())
-    secondWavelength: float = field(init=False, repr=False, default=SecondWavelength())
 
     # Ensemble parameters
     typeOfEnsembleForecast: Grib2Metadata = field(init=False, repr=False, default=TypeOfEnsembleForecast())
@@ -3746,12 +3853,19 @@ class ProductDefinitionTemplate83(ProductDefinitionTemplateBase, ProductDefiniti
     numberOfTimeRanges: int = field(init=False, repr=False, default=NumberOfTimeRanges())
     numberOfMissingValues: int = field(init=False, repr=False, default=NumberOfMissingValues())
 
+    statisticalProcess: Grib2Metadata = field(init=False, repr=False, default=StatisticalProcess())
+    typeOfTimeIncrementOfStatisticalProcess: Grib2Metadata = field(init=False, repr=False, default=TypeOfTimeIncrementOfStatisticalProcess())
+    unitOfTimeRangeOfStatisticalProcess: Grib2Metadata = field(init=False, repr=False, default=UnitOfTimeRangeOfStatisticalProcess())
+    timeRangeOfStatisticalProcess: int = field(init=False, repr=False, default=TimeRangeOfStatisticalProcess())
+    unitOfTimeRangeOfSuccessiveFields: Grib2Metadata = field(init=False, repr=False, default=UnitOfTimeRangeOfSuccessiveFields())
+    timeIncrementOfSuccessiveFields: int = field(init=False, repr=False, default=TimeIncrementOfSuccessiveFields())
+
 
 @dataclass(init=False)
 class ProductDefinitionTemplate84(ProductDefinitionTemplateBase, ProductDefinitionTemplateSurface):
     """[Product Definition Template 4.84](https://www.nco.ncep.noaa.gov/pmb/docs/grib2/grib2_doc/grib2_temp4-84.shtml)"""
 
-    _len = 44
+    _len = 39
     _num = 84
 
     # Aerosol parameters
@@ -3764,15 +3878,6 @@ class ProductDefinitionTemplate84(ProductDefinitionTemplateBase, ProductDefiniti
     scaleFactorOfSecondSize: int = field(init=False, repr=False, default=ScaleFactorOfSecondSize())
     scaledValueOfSecondSize: int = field(init=False, repr=False, default=ScaledValueOfSecondSize())
     secondSizeOfAerosol: float = field(init=False, repr=False, default=SecondSizeOfAerosol())
-
-    # Wavelength parameters
-    typeOfIntervalForAerosolWavelength: Grib2Metadata = field(init=False, repr=False, default=TypeOfIntervalForAerosolWavelength())
-    scaleFactorOfFirstWavelength: int = field(init=False, repr=False, default=ScaleFactorOfFirstWavelength())
-    scaledValueOfFirstWavelength: int = field(init=False, repr=False, default=ScaledValueOfFirstWavelength())
-    firstWavelength: float = field(init=False, repr=False, default=FirstWavelength())
-    scaleFactorOfSecondWavelength: int = field(init=False, repr=False, default=ScaleFactorOfSecondWavelength())
-    scaledValueOfSecondWavelength: int = field(init=False, repr=False, default=ScaledValueOfSecondWavelength())
-    secondWavelength: float = field(init=False, repr=False, default=SecondWavelength())
 
     # Ensemble parameters
     typeOfEnsembleForecast: Grib2Metadata = field(init=False, repr=False, default=TypeOfEnsembleForecast())
@@ -3802,12 +3907,11 @@ class ProductDefinitionTemplate84(ProductDefinitionTemplateBase, ProductDefiniti
 class ProductDefinitionTemplate85(ProductDefinitionTemplateBase, ProductDefinitionTemplateSurface):
     """[Product Definition Template 4.85](https://www.nco.ncep.noaa.gov/pmb/docs/grib2/grib2_doc/grib2_temp4-85.shtml)"""
 
-    _len = 33
+    _len = 38
     _num = 85
 
     # Aerosol parameters
     typeOfAerosol: Grib2Metadata = field(init=False, repr=False, default=TypeOfAerosol())
-    sourceSinkIndicator: Grib2Metadata = field(init=False, repr=False, default=SourceSinkIndicator())
     typeOfIntervalForAerosolSize: Grib2Metadata = field(init=False, repr=False, default=TypeOfIntervalForAerosolSize())
     scaleFactorOfFirstSize: int = field(init=False, repr=False, default=ScaleFactorOfFirstSize())
     scaledValueOfFirstSize: int = field(init=False, repr=False, default=ScaledValueOfFirstSize())
@@ -3816,149 +3920,12 @@ class ProductDefinitionTemplate85(ProductDefinitionTemplateBase, ProductDefiniti
     scaledValueOfSecondSize: int = field(init=False, repr=False, default=ScaledValueOfSecondSize())
     secondSizeOfAerosol: float = field(init=False, repr=False, default=SecondSizeOfAerosol())
 
-    # Wavelength parameters
-    typeOfIntervalForAerosolWavelength: Grib2Metadata = field(init=False, repr=False, default=TypeOfIntervalForAerosolWavelength())
-    scaleFactorOfFirstWavelength: int = field(init=False, repr=False, default=ScaleFactorOfFirstWavelength())
-    scaledValueOfFirstWavelength: int = field(init=False, repr=False, default=ScaledValueOfFirstWavelength())
-    firstWavelength: float = field(init=False, repr=False, default=FirstWavelength())
-    scaleFactorOfSecondWavelength: int = field(init=False, repr=False, default=ScaleFactorOfSecondWavelength())
-    scaledValueOfSecondWavelength: int = field(init=False, repr=False, default=ScaledValueOfSecondWavelength())
-    secondWavelength: float = field(init=False, repr=False, default=SecondWavelength())
-
     # Ensemble parameters
     typeOfEnsembleForecast: Grib2Metadata = field(init=False, repr=False, default=TypeOfEnsembleForecast())
     perturbationNumber: int = field(init=False, repr=False, default=PerturbationNumber())
     numberOfEnsembleForecasts: int = field(init=False, repr=False, default=NumberOfEnsembleForecasts())
 
-
-@dataclass(init=False)
-class ProductDefinitionTemplate40(ProductDefinitionTemplateBase, ProductDefinitionTemplateSurface):
-    """[Product Definition Template 40](https://www.nco.ncep.noaa.gov/pmb/docs/grib2/grib2_doc/grib2_temp4-40.shtml)"""
-
-    _len = 16
-    _num = 40
-    constituentType: Grib2Metadata = field(init=False, repr=False, default=ConstituentType())
-
-
-@dataclass(init=False)
-class ProductDefinitionTemplate41(ProductDefinitionTemplateBase, ProductDefinitionTemplateSurface):
-    """[Product Definition Template 41](https://www.nco.ncep.noaa.gov/pmb/docs/grib2/grib2_doc/grib2_temp4-41.shtml)"""
-
-    _len = 19
-    _num = 41
-    constituentType: Grib2Metadata = field(init=False, repr=False, default=ConstituentType())
-    typeOfEnsembleForecast: Grib2Metadata = field(init=False, repr=False, default=TypeOfEnsembleForecast())
-    perturbationNumber: int = field(init=False, repr=False, default=PerturbationNumber())
-    numberOfEnsembleForecasts: int = field(init=False, repr=False, default=NumberOfEnsembleForecasts())
-
-
-@dataclass(init=False)
-class ProductDefinitionTemplate42(ProductDefinitionTemplateBase, ProductDefinitionTemplateSurface):
-    """[Product Definition Template 42](https://www.nco.ncep.noaa.gov/pmb/docs/grib2/grib2_doc/grib2_temp4-42.shtml)"""
-
-    _len = 30
-    _num = 42
-    constituentType: Grib2Metadata = field(init=False, repr=False, default=ConstituentType())
-    yearOfEndOfTimePeriod: int = field(init=False, repr=False, default=YearOfEndOfTimePeriod())
-    monthOfEndOfTimePeriod: int = field(init=False, repr=False, default=MonthOfEndOfTimePeriod())
-    dayOfEndOfTimePeriod: int = field(init=False, repr=False, default=DayOfEndOfTimePeriod())
-    hourOfEndOfTimePeriod: int = field(init=False, repr=False, default=HourOfEndOfTimePeriod())
-    minuteOfEndOfTimePeriod: int = field(init=False, repr=False, default=MinuteOfEndOfTimePeriod())
-    secondOfEndOfTimePeriod: int = field(init=False, repr=False, default=SecondOfEndOfTimePeriod())
-    numberOfTimeRanges: int = field(init=False, repr=False, default=NumberOfTimeRanges())
-    numberOfMissingValues: int = field(init=False, repr=False, default=NumberOfMissingValues())
-    statisticalProcess: Grib2Metadata = field(init=False, repr=False, default=StatisticalProcess())
-    typeOfTimeIncrementOfStatisticalProcess: Grib2Metadata = field(init=False, repr=False, default=TypeOfTimeIncrementOfStatisticalProcess())
-    unitOfTimeRangeOfStatisticalProcess: Grib2Metadata = field(init=False, repr=False, default=UnitOfTimeRangeOfStatisticalProcess())
-    timeRangeOfStatisticalProcess: int = field(init=False, repr=False, default=TimeRangeOfStatisticalProcess())
-    unitOfTimeRangeOfSuccessiveFields: Grib2Metadata = field(init=False, repr=False, default=UnitOfTimeRangeOfSuccessiveFields())
-    timeIncrementOfSuccessiveFields: int = field(init=False, repr=False, default=TimeIncrementOfSuccessiveFields())
-
-
-@dataclass(init=False)
-class ProductDefinitionTemplate43(ProductDefinitionTemplateBase, ProductDefinitionTemplateSurface):
-    """[Product Definition Template 43](https://www.nco.ncep.noaa.gov/pmb/docs/grib2/grib2_doc/grib2_temp4-43.shtml)"""
-
-    _len = 33
-    _num = 43
-    constituentType: Grib2Metadata = field(init=False, repr=False, default=ConstituentType())
-    typeOfEnsembleForecast: Grib2Metadata = field(init=False, repr=False, default=TypeOfEnsembleForecast())
-    perturbationNumber: int = field(init=False, repr=False, default=PerturbationNumber())
-    numberOfEnsembleForecasts: int = field(init=False, repr=False, default=NumberOfEnsembleForecasts())
-    yearOfEndOfTimePeriod: int = field(init=False, repr=False, default=YearOfEndOfTimePeriod())
-    monthOfEndOfTimePeriod: int = field(init=False, repr=False, default=MonthOfEndOfTimePeriod())
-    dayOfEndOfTimePeriod: int = field(init=False, repr=False, default=DayOfEndOfTimePeriod())
-    hourOfEndOfTimePeriod: int = field(init=False, repr=False, default=HourOfEndOfTimePeriod())
-    minuteOfEndOfTimePeriod: int = field(init=False, repr=False, default=MinuteOfEndOfTimePeriod())
-    secondOfEndOfTimePeriod: int = field(init=False, repr=False, default=SecondOfEndOfTimePeriod())
-    numberOfTimeRanges: int = field(init=False, repr=False, default=NumberOfTimeRanges())
-    numberOfMissingValues: int = field(init=False, repr=False, default=NumberOfMissingValues())
-    statisticalProcess: Grib2Metadata = field(init=False, repr=False, default=StatisticalProcess())
-    typeOfTimeIncrementOfStatisticalProcess: Grib2Metadata = field(init=False, repr=False, default=TypeOfTimeIncrementOfStatisticalProcess())
-    unitOfTimeRangeOfStatisticalProcess: Grib2Metadata = field(init=False, repr=False, default=UnitOfTimeRangeOfStatisticalProcess())
-    timeRangeOfStatisticalProcess: int = field(init=False, repr=False, default=TimeRangeOfStatisticalProcess())
-    unitOfTimeRangeOfSuccessiveFields: Grib2Metadata = field(init=False, repr=False, default=UnitOfTimeRangeOfSuccessiveFields())
-    timeIncrementOfSuccessiveFields: int = field(init=False, repr=False, default=TimeIncrementOfSuccessiveFields())
-
-
-@dataclass(init=False)
-class ProductDefinitionTemplate76(ProductDefinitionTemplateBase, ProductDefinitionTemplateSurface):
-    """[Product Definition Template 4.76](https://www.nco.ncep.noaa.gov/pmb/docs/grib2/grib2_doc/grib2_temp4-76.shtml)"""
-
-    _len = 17
-    _num = 76
-    constituentType: Grib2Metadata = field(init=False, repr=False, default=ConstituentType())
-    sourceSinkIndicator: Grib2Metadata = field(init=False, repr=False, default=SourceSinkIndicator())
-
-
-@dataclass(init=False)
-class ProductDefinitionTemplate77(ProductDefinitionTemplateBase, ProductDefinitionTemplateSurface):
-    """[Product Definition Template 4.77](https://www.nco.ncep.noaa.gov/pmb/docs/grib2/grib2_doc/grib2_temp4-77.shtml)"""
-
-    _len = 20
-    _num = 77
-    constituentType: Grib2Metadata = field(init=False, repr=False, default=ConstituentType())
-    sourceSinkIndicator: Grib2Metadata = field(init=False, repr=False, default=SourceSinkIndicator())
-    typeOfEnsembleForecast: Grib2Metadata = field(init=False, repr=False, default=TypeOfEnsembleForecast())
-    perturbationNumber: int = field(init=False, repr=False, default=PerturbationNumber())
-    numberOfEnsembleForecasts: int = field(init=False, repr=False, default=NumberOfEnsembleForecasts())
-
-
-@dataclass(init=False)
-class ProductDefinitionTemplate78(ProductDefinitionTemplateBase, ProductDefinitionTemplateSurface):
-    """[Product Definition Template 4.78](https://www.nco.ncep.noaa.gov/pmb/docs/grib2/grib2_doc/grib2_temp4-78.shtml)"""
-
-    _len = 31
-    _num = 78
-    constituentType: Grib2Metadata = field(init=False, repr=False, default=ConstituentType())
-    sourceSinkIndicator: Grib2Metadata = field(init=False, repr=False, default=SourceSinkIndicator())
-    yearOfEndOfTimePeriod: int = field(init=False, repr=False, default=YearOfEndOfTimePeriod())
-    monthOfEndOfTimePeriod: int = field(init=False, repr=False, default=MonthOfEndOfTimePeriod())
-    dayOfEndOfTimePeriod: int = field(init=False, repr=False, default=DayOfEndOfTimePeriod())
-    hourOfEndOfTimePeriod: int = field(init=False, repr=False, default=HourOfEndOfTimePeriod())
-    minuteOfEndOfTimePeriod: int = field(init=False, repr=False, default=MinuteOfEndOfTimePeriod())
-    secondOfEndOfTimePeriod: int = field(init=False, repr=False, default=SecondOfEndOfTimePeriod())
-    numberOfTimeRanges: int = field(init=False, repr=False, default=NumberOfTimeRanges())
-    numberOfMissingValues: int = field(init=False, repr=False, default=NumberOfMissingValues())
-    statisticalProcess: Grib2Metadata = field(init=False, repr=False, default=StatisticalProcess())
-    typeOfTimeIncrementOfStatisticalProcess: Grib2Metadata = field(init=False, repr=False, default=TypeOfTimeIncrementOfStatisticalProcess())
-    unitOfTimeRangeOfStatisticalProcess: Grib2Metadata = field(init=False, repr=False, default=UnitOfTimeRangeOfStatisticalProcess())
-    timeRangeOfStatisticalProcess: int = field(init=False, repr=False, default=TimeRangeOfStatisticalProcess())
-    unitOfTimeRangeOfSuccessiveFields: Grib2Metadata = field(init=False, repr=False, default=UnitOfTimeRangeOfSuccessiveFields())
-    timeIncrementOfSuccessiveFields: int = field(init=False, repr=False, default=TimeIncrementOfSuccessiveFields())
-
-
-@dataclass(init=False)
-class ProductDefinitionTemplate79(ProductDefinitionTemplateBase, ProductDefinitionTemplateSurface):
-    """[Product Definition Template 4.79](https://www.nco.ncep.noaa.gov/pmb/docs/grib2/grib2_doc/grib2_temp4-79.shtml)"""
-
-    _len = 34
-    _num = 79
-    constituentType: Grib2Metadata = field(init=False, repr=False, default=ConstituentType())
-    sourceSinkIndicator: Grib2Metadata = field(init=False, repr=False, default=SourceSinkIndicator())
-    typeOfEnsembleForecast: Grib2Metadata = field(init=False, repr=False, default=TypeOfEnsembleForecast())
-    perturbationNumber: int = field(init=False, repr=False, default=PerturbationNumber())
-    numberOfEnsembleForecasts: int = field(init=False, repr=False, default=NumberOfEnsembleForecasts())
+    # Statistical interval parameters
     yearOfEndOfTimePeriod: int = field(init=False, repr=False, default=YearOfEndOfTimePeriod())
     monthOfEndOfTimePeriod: int = field(init=False, repr=False, default=MonthOfEndOfTimePeriod())
     dayOfEndOfTimePeriod: int = field(init=False, repr=False, default=DayOfEndOfTimePeriod())
@@ -4117,6 +4084,234 @@ class ProductDefinitionTemplate79(ProductDefinitionTemplateBase, ProductDefiniti
     timeRangeOfStatisticalProcess: int = field(init=False, repr=False, default=TimeRangeOfStatisticalProcess())
     unitOfTimeRangeOfSuccessiveFields: Grib2Metadata = field(init=False, repr=False, default=UnitOfTimeRangeOfSuccessiveFields())
     timeIncrementOfSuccessiveFields: int = field(init=False, repr=False, default=TimeIncrementOfSuccessiveFields())
+
+
+class DistributionField:
+    """A fixed or parameter-count-dependent entry in PDT 4.58."""
+
+    def __init__(self, index, *, variable=False, table=None):
+        self.index = index
+        self.variable = variable
+        self.table = table
+
+    def _position(self, obj):
+        count = int(obj.section4[8])
+        if not 0 <= count <= 255:
+            raise ValueError("Invalid distribution parameter count.")
+        position = self.index + 2 + (2 * count if self.variable else 0)
+        if position >= len(obj.section4):
+            raise ValueError("Incomplete distribution product definition template.")
+        return position
+
+    def __get__(self, obj, objtype=None):
+        if obj is None:
+            return self
+        value = obj.section4[self._position(obj)]
+        return Grib2Metadata(value, table=self.table) if self.table else value
+
+    def __set__(self, obj, value):
+        from numbers import Integral
+
+        if isinstance(value, Grib2Metadata):
+            value = value.value
+        if isinstance(value, bool) or not isinstance(value, Integral):
+            raise ValueError("Distribution metadata values must be integers.")
+        if not self.variable:
+            lower, upper = 0, 65535
+        elif self.index in {13, 16, 19}:
+            lower, upper = -2147483647, 2147483647
+        elif self.index in {15, 18}:
+            lower, upper = -127, 127
+        elif self.index == 10 or (obj.pdtn == 67 and self.index == 20):
+            lower, upper = 0, 65535
+        elif obj.pdtn == 67 and self.index in {27, 31, 33}:
+            lower, upper = 0, 4294967295
+        else:
+            lower, upper = 0, 255
+        if not lower <= value <= upper:
+            raise ValueError("Distribution metadata value is outside its GRIB2 field range.")
+        obj.section4[self._position(obj)] = value
+
+
+class DistributionParameters:
+    """Raw (scale factor, scaled value) pairs for a distribution function."""
+
+    def __get__(self, obj, objtype=None):
+        if obj is None:
+            return self
+        count = int(obj.section4[8])
+        if not 0 <= count <= 255 or len(obj.section4) < pdt_class_by_pdtn(obj.pdtn)._len + 2 + 2 * count:
+            raise ValueError("Incomplete distribution product definition template.")
+        return [(int(obj.section4[9 + 2 * i]), int(obj.section4[10 + 2 * i])) for i in range(count)]
+
+    def __set__(self, obj, value):
+        from numbers import Integral
+
+        pairs = list(value)
+        if len(pairs) > 255:
+            raise ValueError("At most 255 distribution parameters are supported.")
+        flattened = []
+        for pair in pairs:
+            if len(pair) != 2 or any(isinstance(v, bool) or not isinstance(v, Integral) for v in pair):
+                raise ValueError("Each distribution parameter must be an integer scale/value pair.")
+            scale, scaled = map(int, pair)
+            if not -127 <= scale <= 127 or not -2147483647 <= scaled <= 2147483647:
+                raise ValueError("Distribution parameter is outside its GRIB2 field range.")
+            flattened.extend((scale, scaled))
+        old_count = int(obj.section4[8])
+        if not 0 <= old_count <= 255 or len(obj.section4) < pdt_class_by_pdtn(obj.pdtn)._len + 2 + 2 * old_count:
+            raise ValueError("Incomplete distribution product definition template.")
+        obj.section4 = np.concatenate((obj.section4[:9], np.asarray(flattened, dtype=np.int64), obj.section4[9 + 2 * old_count :]))
+        obj.section4[8] = len(pairs)
+
+
+class DistributionFixedSurfaceInfo:
+    def __init__(self, attribute):
+        self.attribute = attribute
+
+    def __get__(self, obj, objtype=None):
+        if obj is None:
+            return self
+        value = getattr(obj, self.attribute)
+        return [None, None] if value.value == 255 else value.definition
+
+
+class DistributionLeadTime:
+    def __get__(self, obj, objtype=None):
+        if obj is None:
+            return self
+        unit = tables.get_value_from_table(obj.unitOfForecastTime.value, "scale_time_seconds")
+        if unit is None:
+            raise ValueError("Unsupported forecast-time unit.")
+        return datetime.timedelta(seconds=int(unit * obj.valueOfForecastTime)) + obj.duration
+
+    def __set__(self, obj, value):
+        if isinstance(value, np.timedelta64):
+            value = datetime.timedelta(seconds=int(value / np.timedelta64(1, "s")))
+        unit = tables.get_value_from_table(obj.unitOfForecastTime.value, "scale_time_seconds")
+        forecast = value - obj.duration
+        if unit is None or forecast.total_seconds() % unit:
+            raise ValueError("Lead time cannot be represented in the forecast-time unit.")
+        forecast_value = int(forecast.total_seconds() / unit)
+        if not -2147483647 <= forecast_value <= 2147483647:
+            raise ValueError("Lead time is outside the GRIB2 forecast-time field range.")
+        if obj.pdtn == 67:
+            end = obj.refDate + value
+            obj.yearOfEndOfTimePeriod = end.year
+            obj.monthOfEndOfTimePeriod = end.month
+            obj.dayOfEndOfTimePeriod = end.day
+            obj.hourOfEndOfTimePeriod = end.hour
+            obj.minuteOfEndOfTimePeriod = end.minute
+            obj.secondOfEndOfTimePeriod = end.second
+        obj.valueOfForecastTime = forecast_value
+
+
+@dataclass(init=False)
+class ProductDefinitionTemplateDistributionBase(ProductDefinitionTemplateBase, ProductDefinitionTemplateSurface):
+    """Fields shared by chemical distribution-function templates."""
+
+    _len = 23
+    _num = 58
+    constituentType: Grib2Metadata = field(init=False, repr=False, default=ConstituentType())
+    numberOfDistributionModes: int = field(init=False, repr=False, default=DistributionField(3))
+    distributionModeNumber: int = field(init=False, repr=False, default=DistributionField(4))
+    typeOfDistributionFunction: Grib2Metadata = field(init=False, repr=False, default=DistributionField(5, table="4.240"))
+    distributionParameters: list = field(init=False, repr=False, default=DistributionParameters())
+    typeOfGeneratingProcess: Grib2Metadata = field(init=False, repr=False, default=DistributionField(7, variable=True, table="4.3"))
+    backgroundGeneratingProcessIdentifier: int = field(init=False, repr=False, default=DistributionField(8, variable=True))
+    generatingProcess: Grib2Metadata = field(init=False, repr=False, default=DistributionField(9, variable=True, table="generating_process"))
+    hoursAfterDataCutoff: int = field(init=False, repr=False, default=DistributionField(10, variable=True))
+    minutesAfterDataCutoff: int = field(init=False, repr=False, default=DistributionField(11, variable=True))
+    unitOfForecastTime: Grib2Metadata = field(init=False, repr=False, default=DistributionField(12, variable=True, table="4.4"))
+    valueOfForecastTime: int = field(init=False, repr=False, default=DistributionField(13, variable=True))
+    typeOfFirstFixedSurface: Grib2Metadata = field(init=False, repr=False, default=DistributionField(14, variable=True, table="4.5"))
+    scaleFactorOfFirstFixedSurface: int = field(init=False, repr=False, default=DistributionField(15, variable=True))
+    scaledValueOfFirstFixedSurface: int = field(init=False, repr=False, default=DistributionField(16, variable=True))
+    typeOfSecondFixedSurface: Grib2Metadata = field(init=False, repr=False, default=DistributionField(17, variable=True, table="4.5"))
+    scaleFactorOfSecondFixedSurface: int = field(init=False, repr=False, default=DistributionField(18, variable=True))
+    scaledValueOfSecondFixedSurface: int = field(init=False, repr=False, default=DistributionField(19, variable=True))
+    _fixedsfc1info: list = field(init=False, repr=False, default=DistributionFixedSurfaceInfo("typeOfFirstFixedSurface"))
+    _fixedsfc2info: list = field(init=False, repr=False, default=DistributionFixedSurfaceInfo("typeOfSecondFixedSurface"))
+    leadTime: datetime.timedelta = field(init=False, repr=False, default=DistributionLeadTime())
+
+
+@dataclass(init=False)
+class ProductDefinitionTemplate58(ProductDefinitionTemplateDistributionBase):
+    """PDT 4.58: ensemble chemical constituent with a distribution function."""
+
+    typeOfEnsembleForecast: Grib2Metadata = field(init=False, repr=False, default=DistributionField(20, variable=True, table="4.6"))
+    perturbationNumber: int = field(init=False, repr=False, default=DistributionField(21, variable=True))
+    numberOfEnsembleForecasts: int = field(init=False, repr=False, default=DistributionField(22, variable=True))
+
+
+class DistributionDuration:
+    def __get__(self, obj, objtype=None):
+        if obj is None:
+            return self
+        unit = tables.get_value_from_table(obj.unitOfTimeRangeOfStatisticalProcess.value, "scale_time_seconds")
+        if unit is None:
+            raise ValueError("Unsupported statistical time-range unit.")
+        return datetime.timedelta(seconds=int(unit * obj.timeRangeOfStatisticalProcess))
+
+    def __set__(self, obj, value):
+        if isinstance(value, np.timedelta64):
+            value = datetime.timedelta(seconds=int(value / np.timedelta64(1, "s")))
+        unit = tables.get_value_from_table(obj.unitOfTimeRangeOfStatisticalProcess.value, "scale_time_seconds")
+        forecast_unit = tables.get_value_from_table(obj.unitOfForecastTime.value, "scale_time_seconds")
+        lead = obj.leadTime
+        if unit is None or forecast_unit is None or value.total_seconds() % unit or (lead - value).total_seconds() % forecast_unit:
+            raise ValueError("Duration cannot be represented in the encoded time units.")
+        count = int(value.total_seconds() / unit)
+        if not 0 <= count <= 4294967295:
+            raise ValueError("Duration is outside the GRIB2 time-range field range.")
+        obj.timeRangeOfStatisticalProcess = count
+        obj.leadTime = lead
+
+
+class DistributionValidDate:
+    def __get__(self, obj, objtype=None):
+        if obj is None:
+            return self
+        return datetime.datetime(
+            *(
+                int(getattr(obj, name))
+                for name in (
+                    "yearOfEndOfTimePeriod",
+                    "monthOfEndOfTimePeriod",
+                    "dayOfEndOfTimePeriod",
+                    "hourOfEndOfTimePeriod",
+                    "minuteOfEndOfTimePeriod",
+                    "secondOfEndOfTimePeriod",
+                )
+            )
+        )
+
+    def __set__(self, obj, value):
+        warnings.warn("validDate attribute is read-only.")
+
+
+@dataclass(init=False)
+class ProductDefinitionTemplate67(ProductDefinitionTemplateDistributionBase):
+    """PDT 4.67: statistically processed chemical distribution, one time range."""
+
+    _len = 34
+    _num = 67
+    yearOfEndOfTimePeriod: int = field(init=False, repr=False, default=DistributionField(20, variable=True))
+    monthOfEndOfTimePeriod: int = field(init=False, repr=False, default=DistributionField(21, variable=True))
+    dayOfEndOfTimePeriod: int = field(init=False, repr=False, default=DistributionField(22, variable=True))
+    hourOfEndOfTimePeriod: int = field(init=False, repr=False, default=DistributionField(23, variable=True))
+    minuteOfEndOfTimePeriod: int = field(init=False, repr=False, default=DistributionField(24, variable=True))
+    secondOfEndOfTimePeriod: int = field(init=False, repr=False, default=DistributionField(25, variable=True))
+    numberOfTimeRanges: int = field(init=False, repr=False, default=DistributionField(26, variable=True))
+    numberOfMissingValues: int = field(init=False, repr=False, default=DistributionField(27, variable=True))
+    statisticalProcess: Grib2Metadata = field(init=False, repr=False, default=DistributionField(28, variable=True, table="4.10"))
+    typeOfTimeIncrementOfStatisticalProcess: Grib2Metadata = field(init=False, repr=False, default=DistributionField(29, variable=True, table="4.11"))
+    unitOfTimeRangeOfStatisticalProcess: Grib2Metadata = field(init=False, repr=False, default=DistributionField(30, variable=True, table="4.4"))
+    timeRangeOfStatisticalProcess: int = field(init=False, repr=False, default=DistributionField(31, variable=True))
+    unitOfTimeRangeOfSuccessiveFields: Grib2Metadata = field(init=False, repr=False, default=DistributionField(32, variable=True, table="4.4"))
+    timeIncrementOfSuccessiveFields: int = field(init=False, repr=False, default=DistributionField(33, variable=True))
+    duration: datetime.timedelta = field(init=False, repr=False, default=DistributionDuration())
+    validDate: datetime.datetime = field(init=False, repr=False, default=DistributionValidDate())
 
 
 _pdt_by_pdtn = {
@@ -4144,6 +4339,8 @@ _pdt_by_pdtn = {
     48: ProductDefinitionTemplate48,
     49: ProductDefinitionTemplate49,
     50: ProductDefinitionTemplate50,
+    58: ProductDefinitionTemplate58,
+    67: ProductDefinitionTemplate67,
     76: ProductDefinitionTemplate76,
     77: ProductDefinitionTemplate77,
     78: ProductDefinitionTemplate78,
@@ -4171,7 +4368,10 @@ def pdt_class_by_pdtn(pdtn: int):
     pdt_class_by_pdtn
         Product definition template class object (not an instance).
     """
-    return _pdt_by_pdtn[pdtn]
+    try:
+        return _pdt_by_pdtn[pdtn]
+    except KeyError as exc:
+        raise KeyError(f"Product definition template 4.{pdtn} is unsupported.") from exc
 
 
 # ----------------------------------------------------------------------------------------
