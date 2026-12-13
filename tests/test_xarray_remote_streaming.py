@@ -1,5 +1,6 @@
 """Exercise the xarray range reader using a small aerosol GRIB2 fixture."""
 
+from contextlib import ExitStack
 from pathlib import Path
 
 import grib2io
@@ -40,11 +41,10 @@ def test_remote_aerosol_selection_and_inventory_alias(tmp_path):
             xr.open_dataset(uri, engine="grib2io", filters={"shortName": "AOTK"})
 
         filters = {"shortName": "duaodabs550"}
-        with (
-            xr.open_dataset(source_path, engine="grib2io", filters=filters, save_index=False) as local,
-            xr.open_dataset(uri, engine="grib2io", filters=filters) as remote,
-            xr.open_dataset(uri, engine="grib2io", filters=filters, use_index=False) as scanned,
-        ):
+        with ExitStack() as stack:
+            local = stack.enter_context(xr.open_dataset(source_path, engine="grib2io", filters=filters, save_index=False))
+            remote = stack.enter_context(xr.open_dataset(uri, engine="grib2io", filters=filters))
+            scanned = stack.enter_context(xr.open_dataset(uri, engine="grib2io", filters=filters, use_index=False))
             np.testing.assert_array_equal(remote.duaodabs550.values, local.duaodabs550.values)
             np.testing.assert_array_equal(scanned.duaodabs550.values, local.duaodabs550.values)
     finally:
