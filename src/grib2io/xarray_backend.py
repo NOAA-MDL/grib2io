@@ -41,6 +41,7 @@ from numpy.typing import NDArray
 import warnings
 
 from . import tables
+from ._xarray_remote import _extract_string_targets, _is_remote_uri, _open_remote_grib_index, _read_remote_records
 
 import numpy as np
 import pandas as pd
@@ -668,6 +669,8 @@ class GribBackendEntrypoint(BackendEntrypoint):
         data_model=None,
         chunks=None,
         storage_options=None,
+        index_path=None,
+        use_index=True,
     ) -> xr.Dataset:
         """
         Read and parse metadata from a GRIB2 file.
@@ -679,7 +682,7 @@ class GribBackendEntrypoint(BackendEntrypoint):
         drop_variables : list of str, optional
             List of variables to exclude from the dataset.
         save_index : bool, optional
-            Whether to save the GRIB2 index to a file (default is True).
+            Whether to save the local GRIB2 index to a file (default is True).
         filters : dict, optional
             Filter GRIB2 messages to a single hypercube. Dictionary keys can
             be any GRIB2 metadata attribute name.
@@ -690,7 +693,12 @@ class GribBackendEntrypoint(BackendEntrypoint):
             If chunks is provided, it is used to load the dataset into a
             dask-backed dataset.
         storage_options : dict, optional
-            Extra options passed to the storage backend.
+            Extra options passed to the storage backend, such as {"anon": True}
+            for a public S3 bucket.
+        index_path : str, optional
+            Explicit remote wgrib2 or ECMWF sidecar path.
+        use_index : bool, optional
+            Look for a remote sidecar index. Without one, scan message headers.
 
         Returns
         -------
@@ -700,14 +708,25 @@ class GribBackendEntrypoint(BackendEntrypoint):
         if filters is None:
             filters = {}
 
-        with grib2io.open(
-            filename_or_obj,
-            save_index=save_index,
-            _xarray_backend=True,
-            **(storage_options or {}),
-        ) as f:
-            file_index = pd.DataFrame(f._index)
-            file_index = file_index.assign(msg=list(f))
+        remote_options = None
+        if _is_remote_uri(filename_or_obj):
+            file_index, filename_or_obj, remote_options = _open_remote_grib_index(
+                filename_or_obj,
+                filters=filters,
+                storage_options=storage_options,
+                index_path=index_path,
+                use_index=use_index,
+            )
+            if file_index.empty:
+                return xr.Dataset()
+        else:
+            with grib2io.open(
+                filename_or_obj,
+                save_index=save_index,
+                _xarray_backend=True,
+                **(storage_options or {}),
+            ) as f:
+                file_index = pd.DataFrame(f._index).assign(msg=list(f))
 
         ds = _open_dataset_from_index(
             file_index,
@@ -716,6 +735,7 @@ class GribBackendEntrypoint(BackendEntrypoint):
             data_model,
             drop_variables=drop_variables,
             chunks=chunks,
+            remote_options=remote_options,
         )
 
         # Update history for provenance
@@ -843,6 +863,8 @@ class GribBackendArray(BackendArray):
         np.ndarray
             The indexed array.
         """
+        if self.array.remote_options is not None:
+            return self.array._getitem(key, decode_lock=self.lock)
         with self.lock:
             return self.array[key]
 
@@ -1072,6 +1094,7 @@ class OnDiskArray:
     ndim: int = field(init=False)
     geo_ndim: int = field(init=False)
     dtype: str = "float32"
+    remote_options: typing.Optional[dict] = field(default=None, repr=False)
 
     def __post_init__(self):
         # multiple grids not allowed so can just use first
@@ -1090,6 +1113,8 @@ class OnDiskArray:
         self.ndim = len(self.shape)
 
         cols = ["msg", "sectionOffset"]
+        if self.remote_options is not None:
+            cols.extend(("_sec6_range", "_sec7_range"))
         if "file_index" in self.index.columns:
             cols.append("file_index")
         self.index = self.index[cols]
@@ -1108,6 +1133,9 @@ class OnDiskArray:
         np.ndarray
             The retrieved data array.
         """
+        return self._getitem(item)
+
+    def _getitem(self, item: tuple, decode_lock=None) -> np.ndarray:
         # dimensions not in index are internal to tdlpack records; 2 dims for
         # grids; 1 dim for stations
 
@@ -1140,7 +1168,9 @@ class OnDiskArray:
 
         array_field = np.full(array_field_shape, fill_value=np.nan, dtype="float32")
 
-        if "file_index" in index.columns:
+        if self.remote_options is not None:
+            array_field = _read_remote_records(self.file_name, self.remote_options, index, array_field, bool(index_slicer_inclusive), decode_lock)
+        elif "file_index" in index.columns:
             for file_idx, group in index.groupby("file_index"):
                 filename = self.file_name[file_idx] if isinstance(self.file_name, list) else self.file_name
                 with open(filename, mode="rb") as filehandle:
@@ -1578,7 +1608,7 @@ def open_datatree(
     return root
 
 
-def build_da_without_coords(index: pd.DataFrame, cube: dict, filename: str, attrs: dict) -> xr.DataArray:
+def build_da_without_coords(index: pd.DataFrame, cube: dict, filename: str, attrs: dict, *, remote_options=None) -> xr.DataArray:
     """
     Build a DataArray without coordinates from a cube of grib2 messages.
 
@@ -1622,7 +1652,7 @@ def build_da_without_coords(index: pd.DataFrame, cube: dict, filename: str, attr
             f"and GRIB2 index has {len(index)}. Consider applying a filter for dimensions: {dims_to_filter}"
         )
 
-    data = OnDiskArray(filename, index, cube)
+    data = OnDiskArray(filename, index, cube, remote_options=remote_options)
     lock = _LOCK
     data = GribBackendArray(data, lock)
     data = indexing.LazilyIndexedArray(data)
@@ -2917,6 +2947,8 @@ def _open_dataset_from_index(
     drop_variables: typing.Optional[typing.List[str]] = None,
     chunks: typing.Optional[typing.Union[int, typing.Dict[typing.Any, typing.Any], typing.Literal["auto"]]] = None,
     _split_groups: bool = True,
+    *,
+    remote_options: typing.Optional[dict] = None,
 ) -> xr.Dataset:
     """
     Create an xarray Dataset from a GRIB2 index DataFrame.
@@ -2949,6 +2981,16 @@ def _open_dataset_from_index(
     if isinstance(drop_variables, str):
         drop_variables = [drop_variables]
     filters = filters or {}
+    if remote_options is not None and _split_groups and "AOTK" in (_extract_string_targets(filters.get("shortName")) or ()):
+        choices = sorted(
+            {
+                message.shortName
+                for message in file_index.msg
+                if (int(message.section0[2]), int(message.parameterCategory), int(message.parameterNumber)) == (0, 20, 102)
+            }
+        )
+        if choices and "AOTK" not in choices:
+            raise ValueError(f"AOTK is a GRIB inventory abbreviation. Use a canonical shortName. Available names: {', '.join(choices)}.")
     if _split_groups and len(file_index) > 1:
         # Resolve filters before testing ambiguity so an explicit filter can
         # narrow the selected messages before their public names are checked.
@@ -2988,7 +3030,14 @@ def _open_dataset_from_index(
         if len(groups) > 1:
             datasets = [
                 _open_dataset_from_index(
-                    file_index.iloc[positions].copy(), filenames, filters, data_model, drop_variables, chunks, _split_groups=False
+                    file_index.iloc[positions].copy(),
+                    filenames,
+                    filters,
+                    data_model,
+                    drop_variables,
+                    chunks,
+                    _split_groups=False,
+                    remote_options=remote_options,
                 )
                 for positions in groups.values()
             ]
@@ -3025,7 +3074,7 @@ def _open_dataset_from_index(
     # create dataframe and add datarrays without any coords
     ds = xr.Dataset()
     for var_df, var_cube in zip(frames, cubes):
-        da = build_da_without_coords(var_df, var_cube, filenames, attrs)
+        da = build_da_without_coords(var_df, var_cube, filenames, attrs, remote_options=remote_options)
 
         # Assign variable-specific coords from its cube
         coords = coords_from_cube(var_cube)
