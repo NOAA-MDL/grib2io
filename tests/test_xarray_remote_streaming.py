@@ -1,4 +1,4 @@
-"""Exercise the xarray range reader using a small aerosol GRIB2 fixture."""
+"""Exercise the xarray range reader using GRIB2 fixtures."""
 
 from contextlib import ExitStack
 from pathlib import Path
@@ -47,5 +47,32 @@ def test_remote_aerosol_selection_and_inventory_alias(tmp_path):
             scanned = stack.enter_context(xr.open_dataset(uri, engine="grib2io", filters=filters, use_index=False))
             np.testing.assert_array_equal(remote.duaodabs550.values, local.duaodabs550.values)
             np.testing.assert_array_equal(scanned.duaodabs550.values, local.duaodabs550.values)
+    finally:
+        fs.rm([uri, uri + ".idx"])
+
+
+@pytest.mark.parametrize("use_index", [True, False])
+def test_remote_unmatched_shortname_raises(tmp_path, use_index):
+    fsspec = pytest.importorskip("fsspec")
+    source_path = Path(__file__).parent / "input_data" / "gfs.t00z.pgrb2.1p00.f024"
+    with grib2io.open(source_path, save_index=False) as source:
+        offset, size = next(
+            (offset, size)
+            for msg, offset, size in zip(source, source._index["offset"], source._index["msgSize"])
+            if msg.shortName == "PRMSL"
+        )
+    with source_path.open("rb") as source:
+        source.seek(offset)
+        payload = source.read(size)
+
+    fs = fsspec.filesystem("memory")
+    uri = f"memory://{tmp_path.name}/pressure.grib2"
+    fs.pipe_file(uri, payload)
+    fs.pipe_file(uri + ".idx", b"1:0:d=2024040100:PRMSL:mean sea level:anl:\n")
+    try:
+        with pytest.raises(ValueError, match=r"No remote GRIB2 messages match shortName filter 'mslp'"):
+            xr.open_dataset(uri, engine="grib2io", filters={"shortName": "mslp"}, use_index=use_index)
+        with xr.open_dataset(uri, engine="grib2io", filters={"shortName": "PRMSL"}, use_index=use_index) as ds:
+            assert list(ds.data_vars) == ["PRMSL"]
     finally:
         fs.rm([uri, uri + ".idx"])

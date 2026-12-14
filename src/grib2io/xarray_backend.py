@@ -718,6 +718,8 @@ class GribBackendEntrypoint(BackendEntrypoint):
                 use_index=use_index,
             )
             if file_index.empty:
+                if "shortName" in filters:
+                    raise ValueError(f"No remote GRIB2 messages match shortName filter {filters['shortName']!r}.")
                 return xr.Dataset()
         else:
             with grib2io.open(
@@ -2991,6 +2993,11 @@ def _open_dataset_from_index(
         )
         if choices and "AOTK" not in choices:
             raise ValueError(f"AOTK is a GRIB inventory abbreviation. Use a canonical shortName. Available names: {', '.join(choices)}.")
+    if remote_options is not None and _split_groups and "shortName" in filters:
+        if "shortName" not in file_index.columns:
+            file_index = file_index.assign(shortName=file_index.msg.apply(lambda message: message.shortName))
+        if filter_index(file_index, "shortName", filters["shortName"]).empty:
+            raise ValueError(f"No remote GRIB2 messages match shortName filter {filters['shortName']!r}.")
     if _split_groups and len(file_index) > 1:
         # Resolve filters before testing ambiguity so an explicit filter can
         # narrow the selected messages before their public names are checked.

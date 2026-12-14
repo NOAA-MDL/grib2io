@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import lru_cache
@@ -241,19 +242,19 @@ def _aerosol_name_slug(name):
     return value
 
 
-def ncep_aerosol_short_name(code):
-    """Return a compact NCEP aerosol name, disambiguated by code if needed."""
-    names = dict(NCEP_AEROSOL_NAMES)
-    name = names.get(code)
-    if name is None:
-        return None
-    alias = _aerosol_name_slug(name)
-    duplicates = [other for other, desc in NCEP_AEROSOL_NAMES if _aerosol_name_slug(desc) == alias]
-    if len(duplicates) > 1:
-        alias = f"{alias}_a{code}"
+@lru_cache(maxsize=1)
+def _ncep_aerosol_short_names():
+    """Build the collision-resolved names for the bundled NCEP aerosol table."""
+    aliases = [(code, _aerosol_name_slug(name)) for code, name in NCEP_AEROSOL_NAMES]
+    counts = Counter(alias for _, alias in aliases)
     # Aerosol and constituent tables are separate selectors but share the
     # public namespace. Keep their species tokens disjoint.
-    return "aer_" + alias
+    return {code: f"aer_{alias}_a{code}" if counts[alias] > 1 else f"aer_{alias}" for code, alias in aliases}
+
+
+def ncep_aerosol_short_name(code):
+    """Return a compact NCEP aerosol name, disambiguated by code if needed."""
+    return _ncep_aerosol_short_names().get(code)
 
 
 def ncep_quantity_prefix(code, abbreviation, *, aerosol=False):
@@ -262,6 +263,7 @@ def ncep_quantity_prefix(code, abbreviation, *, aerosol=False):
     return "aer_" + prefix if aerosol else prefix
 
 
+@lru_cache(maxsize=1024)
 def ncep_aerosol_product_token(code):
     """Return a readable, concise species token from the current NCEP table text."""
     name = dict(NCEP_AEROSOL_NAMES).get(int(code), "")
@@ -376,21 +378,23 @@ def ncep_chemical_codes_for_short_name(short_name):
     return tuple(int(code) for code in entries if str(code).isdigit() and ncep_chemical_short_name(code) == short_name)
 
 
-def ncep_chemical_short_name(code):
-    """Return the NCEP formula/name token, disambiguated on actual collisions."""
+@lru_cache(maxsize=1)
+def _ncep_chemical_short_names():
+    """Build the collision-resolved names for the bundled NCEP constituent table."""
     from . import get_table
 
-    entries = get_table("4.230")
-    definition = entries.get(str(code))
-    if not definition:
-        return None
-    alias = ncep_chemical_formula_token(definition[1] if len(definition) > 1 else "", definition[0])
-    duplicates = [
-        other_code
-        for other_code, other in entries.items()
-        if str(other_code).isdigit() and other and ncep_chemical_formula_token(other[1] if len(other) > 1 else "", other[0]) == alias
-    ]
-    return f"{alias}_c{code}" if len(duplicates) > 1 else alias
+    aliases = {
+        code: ncep_chemical_formula_token(definition[1] if len(definition) > 1 else "", definition[0])
+        for code, definition in get_table("4.230").items()
+        if definition
+    }
+    counts = Counter(alias for code, alias in aliases.items() if str(code).isdigit())
+    return {code: f"{alias}_c{code}" if counts[alias] > 1 else alias for code, alias in aliases.items()}
+
+
+def ncep_chemical_short_name(code):
+    """Return the NCEP formula/name token, disambiguated on actual collisions."""
+    return _ncep_chemical_short_names().get(str(code))
 
 
 def ncep_aerosol_codes_for_short_name(short_name):

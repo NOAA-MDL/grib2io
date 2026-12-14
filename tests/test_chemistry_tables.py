@@ -321,18 +321,31 @@ def test_chemistry_name_uses_ncep_constituent_formula():
 
 
 def test_species_synonyms_are_keyed_by_ncep_formula_not_constituent_code(monkeypatch):
+    from functools import lru_cache
+
     from grib2io import tables
-    from grib2io.tables.chemistry_names import ncep_chemical_short_name
+    from grib2io.tables import chemistry_names
 
     original_get_table = tables.get_table
+    table_reads = 0
 
     def synthetic_table(name, *args, **kwargs):
+        nonlocal table_reads
         if name == "4.230":
-            return {"65000": ["Synthetic aromatic peroxide radical", "ArOO"]}
+            table_reads += 1
+            return {
+                "65000": ["Synthetic aromatic peroxide radical", "ArOO"],
+                "65001": ["Synthetic compound", "H2O"],
+                "65002": ["Another synthetic compound", "H2O"],
+            }
         return original_get_table(name, *args, **kwargs)
 
     monkeypatch.setattr(tables, "get_table", synthetic_table)
-    assert ncep_chemical_short_name(65000) == "AROO2"
+    monkeypatch.setattr(chemistry_names, "_ncep_chemical_short_names", lru_cache(maxsize=1)(chemistry_names._ncep_chemical_short_names.__wrapped__))
+    assert chemistry_names.ncep_chemical_short_name(65000) == "AROO2"
+    assert chemistry_names.ncep_chemical_short_name(65001) == "H2O_c65001"
+    assert chemistry_names.ncep_chemical_short_name("65002") == "H2O_c65002"
+    assert table_reads == 1
 
 
 def test_aerosol_constituent_aliases_use_compact_species_tokens():
