@@ -57,9 +57,7 @@ def test_remote_unmatched_shortname_raises(tmp_path, use_index):
     source_path = Path(__file__).parent / "input_data" / "gfs.t00z.pgrb2.1p00.f024"
     with grib2io.open(source_path, save_index=False) as source:
         offset, size = next(
-            (offset, size)
-            for msg, offset, size in zip(source, source._index["offset"], source._index["msgSize"])
-            if msg.shortName == "PRMSL"
+            (offset, size) for msg, offset, size in zip(source, source._index["offset"], source._index["msgSize"]) if msg.shortName == "PRMSL"
         )
     with source_path.open("rb") as source:
         source.seek(offset)
