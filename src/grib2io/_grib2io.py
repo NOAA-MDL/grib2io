@@ -91,7 +91,9 @@ from . import utils
 from grib2io.utils import spatial
 
 DEFAULT_DRT_LEN = 20
-DEFAULT_FILL_VALUE = 9.9692099683868690e36
+DEFAULT_FILL_VALUE = np.float32(-9999)
+DEFAULT_PRIMARY_MISSING_VALUE = np.float32(-9999)
+DEFAULT_SECONDARY_MISSING_VALUE = np.float32(-8888)
 DEFAULT_NUMPY_INT = np.int64
 GRIB2_EDITION_NUMBER = 2
 TYPE_OF_VALUES_DTYPE = ("float32", "int32")
@@ -1249,14 +1251,23 @@ class _Grib2Message:
         if bitmapflag in {0, 254}:
             fld = np.where(np.isnan(fld), 0, fld)
         else:
-            if np.isnan(fld).any():
-                if hasattr(self, "priMissingValue"):
-                    fld = np.where(np.isnan(fld), self.priMissingValue, fld)
-            if hasattr(self, "_missvalmap"):
-                if hasattr(self, "priMissingValue"):
-                    fld = np.where(self._missvalmap == 1, self.priMissingValue, fld)
-                if hasattr(self, "secMissingValue"):
-                    fld = np.where(self._missvalmap == 2, self.secMissingValue, fld)
+            if self.drtn in {2, 3} and np.isnan(fld).any():
+                if self.typeOfMissingValueManagement not in {1, 2}:
+                    self.typeOfMissingValueManagement = 1
+                if self.priMissingValue is None:
+                    self.priMissingValue = DEFAULT_PRIMARY_MISSING_VALUE
+                fld = np.where(np.isnan(fld), self.priMissingValue, fld)
+
+                if self.typeOfMissingValueManagement == 2:
+                    if self.secMissingValue is None:
+                        self.secMissingValue = DEFAULT_SECONDARY_MISSING_VALUE
+                    fld = np.where(np.isnan(fld), self.secMissingValue, fld)
+
+                if hasattr(self, "_missvalmap"):
+                    if hasattr(self, "priMissingValue"):
+                        fld = np.where(self._missvalmap == 1, self.priMissingValue, fld)
+                    if hasattr(self, "secMissingValue"):
+                        fld = np.where(self._missvalmap == 2, self.secMissingValue, fld)
 
         # Add sections 4, 5, 6, and 7.
         self._msg, self._pos = g2clib.grib2_addfield(
