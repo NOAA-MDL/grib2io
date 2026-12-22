@@ -1250,24 +1250,25 @@ class _Grib2Message:
         fld = np.ravel(fld)
         if bitmapflag in {0, 254}:
             fld = np.where(np.isnan(fld), 0, fld)
-        else:
-            if self.drtn in {2, 3} and np.isnan(fld).any():
-                if self.typeOfMissingValueManagement not in {1, 2}:
-                    self.typeOfMissingValueManagement = 1
-                if self.priMissingValue is None:
-                    self.priMissingValue = DEFAULT_PRIMARY_MISSING_VALUE
-                fld = np.where(np.isnan(fld), self.priMissingValue, fld)
 
-                if self.typeOfMissingValueManagement == 2:
-                    if self.secMissingValue is None:
-                        self.secMissingValue = DEFAULT_SECONDARY_MISSING_VALUE
-                    fld = np.where(np.isnan(fld), self.secMissingValue, fld)
+        # Handle missing values when using complex packing
+        if self.drtn in {2, 3} and np.isnan(fld).any():
+            if self.typeOfMissingValueManagement not in {1, 2}:
+                self.typeOfMissingValueManagement = 1
+            if self.priMissingValue in {None, 0}:
+                self.priMissingValue = DEFAULT_PRIMARY_MISSING_VALUE
+            fld = np.where(np.isnan(fld), self.priMissingValue, fld)
 
-                if hasattr(self, "_missvalmap"):
-                    if hasattr(self, "priMissingValue"):
-                        fld = np.where(self._missvalmap == 1, self.priMissingValue, fld)
-                    if hasattr(self, "secMissingValue"):
-                        fld = np.where(self._missvalmap == 2, self.secMissingValue, fld)
+            if self.typeOfMissingValueManagement == 2:
+                if self.secMissingValue in {None, 0}:
+                    self.secMissingValue = DEFAULT_SECONDARY_MISSING_VALUE
+                fld = np.where(np.isnan(fld), self.secMissingValue, fld)
+
+            if hasattr(self, "_missvalmap"):
+                if hasattr(self, "priMissingValue"):
+                    fld = np.where(self._missvalmap == 1, self.priMissingValue, fld)
+                if hasattr(self, "secMissingValue"):
+                    fld = np.where(self._missvalmap == 2, self.secMissingValue, fld)
 
         # Add sections 4, 5, 6, and 7.
         self._msg, self._pos = g2clib.grib2_addfield(
