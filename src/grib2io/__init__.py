@@ -1,5 +1,6 @@
 from ._grib2io import (
     open,
+    set_auto_nans,
     interpolate,
     interpolate_to_stations,
     Grib2Message,
