@@ -110,8 +110,11 @@ def get_value_from_table(
     except KeyError:
         for k in tbl.keys():
             if "-" in k:
-                bounds = k.split("-")
-                if value >= bounds[0] and value <= bounds[1]:
+                lower, _, upper = k.partition("-")
+                # Compare as integers, not as strings ("100" < "21").
+                if not (lower.isdigit() and upper.isdigit() and value.isdigit()):
+                    continue
+                if int(lower) <= int(value) <= int(upper):
                     return tbl[k]
         return None
 
